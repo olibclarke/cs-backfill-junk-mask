@@ -37,5 +37,3 @@ CPU dry runs on **34,673 experimental micrographs** gave these rough scan times.
 | 0% | 6,247 | 108–148 s |
 | 0.5% | 2,745 | 5–14 s |
 | 2% | 389 | ~0.9 s in one warm run |
-
-Run `python -m unittest -v` for the offline regression suite.

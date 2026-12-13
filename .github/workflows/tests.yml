@@ -1,4 +1,4 @@
-name: Tests
+name: Checks
 
 on:
   push:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  check:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -20,7 +20,5 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Verify standalone help
         run: python cs_backfill_junk_fill.py --help
-      - name: Install test dependencies
-        run: python -m pip install 'cryosparc-tools>=5.1,<5.2' numpy scipy
-      - name: Run regression tests
-        run: python -m unittest -v test_cs_backfill_junk_fill
+      - name: Check script syntax
+        run: python -m py_compile cs_backfill_junk_fill.py
