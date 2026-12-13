@@ -1,0 +1,1262 @@
+#!/usr/bin/env python3
+r"""Backfill CryoSPARC carbon/gold junk labels outside partially visible holes.
+
+Give an exposure output carrying native junk annotations. The script fills
+background on the convex side of a curved carbon/gold band spanning two detector
+edges. Several bands that trace the same hole are handled automatically. The
+script publishes a new External job with the original exposures and repaired labels.
+
+Requires CryoSPARC 5.1+, Python 3.10+, NumPy, SciPy, cryosparc-tools matching
+the server, and access to the CryoSPARC project directory. This tool runs on
+the CPU. Inspect proposed changes with a dry run.
+
+    python cs_backfill_junk_fill.py P1 W1 J123:exposures \
+        --max-exposures 100 --dry-run --report backfill.csv
+
+Omit --dry-run to publish. Connect the new micrographs output to a junk-aware
+job and enable Use junk mask. The source settings must include carbon/gold.
+Use --min-carbon-gold-percent to override the default 2% area cutoff.
+Direct Junk Detector outputs can screen exposures using their stored label areas.
+For an exposure where you have visually confirmed the detector mislabeled the
+support edge as extrinsic ice, select it with --extrinsic-ice-edge UID.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import sys
+import time
+from collections import Counter
+from importlib import import_module
+from pathlib import Path
+
+ANNOTATION = "annotation_blob"
+STALE_SLOTS = {"junk_stats"}
+REPORT_FIELDS = (
+    "uid",
+    "micrograph",
+    "status",
+    "edge_label",
+    "mask_path",
+    "rows",
+    "cols",
+    "carbon_gold_before",
+    "carbon_gold_percent",
+    "carbon_gold_percent_source",
+    "pixels_added",
+    "small_pixels_added",
+)
+STDOUT_AVAILABLE = True
+
+
+_DETECTOR_EDGES = ((0, False), (0, True), (1, False), (1, True))
+
+
+def _carbon_edge_contacts(component, bounds, shape, gap):
+    import numpy as np
+
+    contacts = []
+    for axis, far_side in _DETECTOR_EDGES:
+        limit = bounds[axis].stop - 1 if far_side else bounds[axis].start
+        wall = shape[axis] - 1 if far_side else 0
+        if abs(limit - wall) > gap:
+            continue
+
+        line = component.take(-1 if far_side else 0, axis=axis)
+        positions = np.flatnonzero(line) + bounds[1 - axis].start
+        along = positions[len(positions) // 2]
+        point = (limit, along) if axis == 0 else (along, limit)
+        contacts.append((axis, wall, point, int(positions[-1] - positions[0] + 1)))
+    return contacts
+
+
+def _carbon_bow_direction(component, bounds, origin, tangent, normal, span, minimum):
+    """Require both band flanks to bow toward the same side of their secants."""
+
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    yy, xx = np.nonzero(component)
+    dy = yy.astype(np.float32) + (bounds[0].start - origin[0])
+    dx = xx.astype(np.float32) + (bounds[1].start - origin[1])
+    along = (dy * tangent[0] + dx * tangent[1]) / span
+    use = (along >= 0.025) & (along < 0.975)
+    across = dy[use] * normal[0] + dx[use] * normal[1]
+
+    count = min(27, max(7, int(span / 2)))
+    bins = ((along[use] - 0.025) * (count / 0.95)).astype(np.intp)
+    bins = np.minimum(bins, count - 1)
+    lower, upper = np.full(count, np.inf), np.full(count, -np.inf)
+    np.minimum.at(lower, bins, across)
+    np.maximum.at(upper, bins, across)
+    if not np.isfinite(lower).all():
+        return 0
+
+    times = 0.025 + (np.arange(count) + 0.5) * 0.95 / count
+    middle = np.abs(times - 0.5) <= 0.15
+    body = np.abs(times - 0.5) <= 0.32
+    flanks = ndi.median_filter(np.stack((lower, upper)), size=(1, 3), mode="nearest")
+    rim_count = max(1, count // 10)
+    start, end = times[:rim_count].mean(), times[-rim_count:].mean()
+    first = np.median(flanks[:, :rim_count], axis=1, keepdims=True)
+    last = np.median(flanks[:, -rim_count:], axis=1, keepdims=True)
+    baseline = first + (last - first) * (times - start) / (end - start)
+    residuals = flanks - baseline
+
+    bow = np.median(flanks[:, middle].mean(axis=0))
+    direction = 1 if bow > 0 else -1
+    if abs(bow) < minimum:
+        return 0
+    if np.median(direction * residuals[:, middle], axis=1).min() < 0.25 * minimum:
+        return 0
+    if np.quantile(direction * residuals[:, body], 0.1) < -0.35 * minimum:
+        return 0
+    return direction
+
+
+def _carbon_exterior_region(regions, exterior, origin, chord, normal, direction):
+    """Vote along transects through the middle of the arc, starting on its convex side."""
+
+    import numpy as np
+
+    reach = int(np.ceil(np.hypot(*regions.shape)))
+    distances = np.arange(reach, -reach - 1, -0.75)
+    yy = distances * direction * normal[0]
+    xx = distances * direction * normal[1]
+    votes = []
+    for fraction in np.linspace(0.32, 0.68, 5):
+        y, x = origin + fraction * chord
+        rows, cols = np.rint(y + yy).astype(np.intp), np.rint(x + xx).astype(np.intp)
+        inside = (
+            (rows >= 0)
+            & (rows < regions.shape[0])
+            & (cols >= 0)
+            & (cols < regions.shape[1])
+        )
+        path = regions[rows[inside], cols[inside]]
+        path = path[(path == exterior[0]) | (path == exterior[1])]
+        changes = np.flatnonzero(path[1:] != path[:-1])
+        if len(changes) == 1:
+            votes.append(path[0])
+        elif len(changes) > 1:
+            return None
+    return votes[0] if len(votes) >= 3 and len(set(votes)) == 1 else None
+
+
+def _carbon_gap_bridge(component, bounds, shape, axis, wall, point, signed_normal):
+    """Project the convex flank across a near-contact gap with an outward margin."""
+
+    import numpy as np
+
+    depth = abs(point[axis] - wall)
+    other_axis = 1 - axis
+    normal_along_edge = signed_normal[other_axis]
+    if abs(normal_along_edge) < 0.15:
+        return None
+    outward = 1 if normal_along_edge > 0 else -1
+    rows = component if axis == 0 else component.T
+    if wall != 0:
+        rows = rows[::-1]
+
+    sample_depth = min(rows.shape[0], max(6, 2 * depth + 1))
+    steps = np.unique(np.rint(np.linspace(0, sample_depth - 1, 12)).astype(np.intp))
+    row, col = np.nonzero(rows[steps])
+    flank = np.full(len(steps), -np.inf)
+    np.maximum.at(flank, row, outward * (col + bounds[other_axis].start))
+    if len(steps) < 3 or not np.isfinite(flank).all():
+        return None
+
+    high, low = np.tril_indices(len(steps), k=-1)
+    slope = np.median((flank[high] - flank[low]) / (steps[high] - steps[low]))
+    offsets = flank - slope * steps
+    target = max(flank[0], np.quantile(offsets, 0.9)) - depth * slope + 1.0
+    start, end = int(outward * flank[0]), int(outward * np.ceil(target))
+    if end < 0 or end >= shape[other_axis]:
+        return None
+
+    samples = max(depth, abs(end - start)) + 1
+    across = np.rint(np.linspace(start, end, samples)).astype(np.intp)
+    inward = np.rint(np.linspace(point[axis], wall, samples)).astype(np.intp)
+    return (inward, across) if axis == 0 else (across, inward)
+
+
+def _carbon_component_fill(component, bounds, shape, contacts, min_bow_fraction):
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    if any(width > 0.25 * shape[1 - axis] for axis, _, _, width in contacts):
+        return None, "wide_edge_contact"
+
+    origin, endpoint = (np.asarray(point, dtype=float) for _, _, point, _ in contacts)
+    chord = endpoint - origin
+    span = np.hypot(*chord)
+    max_gap = max(abs(point[axis] - wall) for axis, wall, point, _ in contacts)
+    if span < max(12, 5 * max_gap, 0.10 * min(shape)):
+        return None, "short_crescent"
+    tangent = chord / span
+    normal = np.array([-tangent[1], tangent[0]])
+    direction = _carbon_bow_direction(
+        component,
+        bounds,
+        origin,
+        tangent,
+        normal,
+        span,
+        max(1.0, min_bow_fraction * span),
+    )
+    if direction == 0:
+        return None, "no_clear_convex_bow"
+
+    barrier = np.zeros(shape, dtype=bool)
+    barrier[bounds] = component
+    bridges = []
+    for axis, wall, point, _ in contacts:
+        if point[axis] != wall:
+            bridge = _carbon_gap_bridge(
+                component, bounds, shape, axis, wall, point, direction * normal
+            )
+            if bridge is None:
+                return None, "ambiguous_near_edge_contact"
+            barrier[bridge] = True
+            bridges.append(bridge)
+
+    # Use dual connectivity so an 8-connected diagonal band separates the 4-connected background.
+    regions, _ = ndi.label(~barrier)
+    exterior = np.unique(
+        np.concatenate((regions[0], regions[-1], regions[:, 0], regions[:, -1]))
+    )
+    exterior = exterior[exterior != 0]
+    if len(exterior) != 2:
+        return None, "does_not_split_detector"
+
+    selected = _carbon_exterior_region(
+        regions, exterior, origin, chord, normal, direction
+    )
+    if selected is None:
+        return None, "ambiguous_convex_side"
+    # A rough fragment clipping a corner can bow into the ice and otherwise
+    # assign almost the whole detector to gold. Require substantial room on
+    # the concave side before accepting that outcome for adjacent edges.
+    if contacts[0][0] != contacts[1][0]:
+        concave = exterior[exterior != selected][0]
+        if np.count_nonzero(regions == concave) < 0.15 * regions.size:
+            return None, "small_concave_corner"
+    addition = regions == selected
+    if np.count_nonzero(addition) < max(4, 0.0005 * addition.size):
+        return None, "small_exterior_region"
+    for bridge in bridges:
+        addition[bridge] = True
+    return addition, "filled"
+
+
+def _foil_arc_samples(component, bounds, contacts):
+    """Estimate the observed band midline using perpendicular cross-sections."""
+    import numpy as np
+
+    start, stop = (np.asarray(point, dtype=float) for _, _, point, _ in contacts)
+    chord = stop - start
+    span = np.linalg.norm(chord)
+    tangent = chord / span
+    normal = np.array([-tangent[1], tangent[0]])
+    points = np.column_stack(np.nonzero(component)) + [b.start for b in bounds]
+    along = ((points - start) @ tangent) / span
+    across = (points - start) @ normal
+    count = min(24, max(8, int(span / 3)))
+    indices = np.floor((along - 0.05) * count / 0.90).astype(np.intp)
+    positions = []
+    half_widths = []
+    for index in range(count):
+        inside = indices == index
+        if not np.any(inside):
+            continue
+        low, high = np.quantile(across[inside], [0.1, 0.9])
+        along_bin = np.median(along[inside])
+        across_bin = np.median(across[inside])
+        positions.append(start + along_bin * chord + across_bin * normal)
+        half_widths.append((high - low) / 2)
+    if len(positions) < 7:
+        return None
+    return np.asarray(positions), float(np.median(half_widths))
+
+
+def _foil_models(points, shape):
+    """Yield a circle and a conditioned ellipse in physical label-grid coordinates."""
+    import numpy as np
+
+    origin = np.asarray(shape, dtype=float) / 2
+    scale = max(shape)
+    centered = (points - origin) / scale
+    y, x = centered.T
+    circle_design = np.column_stack((2 * y, 2 * x, np.ones(len(points))))
+    circle, _, rank, singular = np.linalg.lstsq(
+        circle_design, y * y + x * x, rcond=None
+    )
+    if rank == 3 and singular[-1] >= 0.02 * singular[0]:
+        center = origin + scale * circle[:2]
+        radius = np.median(np.linalg.norm(points - center, axis=1))
+        if 0 < radius <= 2 * np.hypot(*shape):
+            yield center, np.eye(2) / radius**2
+
+    # Fit the quadratic in scaled coordinates. Reject ill-conditioned, open, and highly
+    # elongated conics before using any extrapolated model normals.
+    design = np.column_stack((y * y, 2 * y * x, x * x, y, x))
+    conic, _, rank, singular = np.linalg.lstsq(design, np.ones(len(points)), rcond=None)
+    if rank != 5 or singular[-1] < 0.004 * singular[0]:
+        return
+    quadratic = np.array([[conic[0], conic[1]], [conic[1], conic[2]]])
+    center = (
+        -0.5 * np.linalg.solve(quadratic, conic[3:])
+        if np.linalg.det(quadratic) > 0
+        else None
+    )
+    if center is None:
+        return
+    level = 1 + center @ quadratic @ center
+    if abs(level) < 1e-6:
+        return
+    quadratic /= level
+    eigen = np.linalg.eigvalsh(quadratic)
+    if eigen[0] <= 0 or np.sqrt(eigen[0] / eigen[1]) < 0.55:
+        return
+    if scale / np.sqrt(eigen[0]) > 2 * np.hypot(*shape):
+        return
+    yield origin + scale * center, quadratic / scale**2
+
+
+def _foil_arc_bow(points, center):
+    import numpy as np
+
+    chord = points[-1] - points[0]
+    span = np.linalg.norm(chord)
+    if span <= np.finfo(float).eps:
+        return 0.0
+    normal = np.array([-chord[1], chord[0]])
+    normal /= span
+    if (0.5 * (points[0] + points[-1]) - center) @ normal < 0:
+        normal = -normal
+    i, j = len(points) // 3, (2 * len(points)) // 3 + 1
+    return float(np.median((points[i:j] - points[0]) @ normal))
+
+
+def _foil_model_matches(arcs, center, quadratic):
+    import numpy as np
+
+    observed_bows = []
+    for _, _, _, points, half_width in arcs:
+        offset = points - center
+        gradient = offset @ quadratic
+        rho = np.sqrt(np.einsum("ij,ij->i", gradient, offset))
+        if np.any(rho < 0.5):
+            return False
+        distance = np.abs(rho - 1) * rho / np.linalg.norm(gradient, axis=1)
+        tolerance = max(1.25, min(5.0, 0.35 * half_width + 0.5))
+        if np.quantile(distance, 0.9) > tolerance:
+            return False
+        predicted = center + offset / rho[:, None]
+        measured_bow = _foil_arc_bow(points, center)
+        expected_bow = _foil_arc_bow(predicted, center)
+        if measured_bow < -0.55 or (
+            expected_bow > 1.0 and measured_bow < 0.25 * expected_bow
+        ):
+            return False
+        observed_bows.append(measured_bow)
+    return np.count_nonzero(np.asarray(observed_bows) >= 0.40) >= 2
+
+
+def _foil_adjacent_regions(regions, points, half_width, center, quadratic):
+    """Sample both sides of each observed rim, starting within the band."""
+    import numpy as np
+
+    n = len(points)
+    indices = np.unique(
+        np.rint(np.linspace(0.15 * (n - 1), 0.85 * (n - 1), 7)).astype(np.intp)
+    )
+    forward = points[indices]
+    normal = (forward - center) @ quadratic
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    steps = np.arange(0.0, max(7, 4 * half_width + 5), 0.75)
+    sided_regions = []
+    for sign in (-1, 1):
+        samples = np.rint(
+            forward[:, None, :] + sign * steps[None, :, None] * normal[:, None, :]
+        ).astype(np.intp)
+        within = np.all((samples >= 0) & (samples < regions.shape), axis=-1)
+        rows, cols = np.moveaxis(samples.clip(0, np.asarray(regions.shape) - 1), -1, 0)
+        labels = regions[rows, cols]
+        hits = within & (labels > 0)
+        first = labels[np.arange(len(labels)), np.argmax(hits, axis=1)][
+            hits.any(axis=1)
+        ]
+        counts = np.bincount(first)
+        if len(first) < 4 or counts.max() < max(4, len(first) - 1):
+            return None
+        sided_regions.append(int(counts.argmax()))
+    return tuple(sided_regions)
+
+
+def _foil_shared_caps(mask, arcs, center, quadratic):
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    barrier = np.zeros_like(mask)
+    bridges = []
+    for component, bounds, contacts, points, _ in arcs:
+        barrier[bounds] |= component
+        for axis, wall, point, _ in contacts:
+            if point[axis] == wall:
+                continue
+            normal = (np.asarray(point) - center) @ quadratic
+            normal /= np.linalg.norm(normal)
+            bridge = _carbon_gap_bridge(
+                component, bounds, mask.shape, axis, wall, point, normal
+            )
+            if bridge is None:
+                return None
+            barrier[bridge] = True
+            bridges.append(bridge)
+    regions, _ = ndi.label(~barrier)
+    perimeter = np.unique(
+        np.concatenate((regions[0], regions[-1], regions[:, 0], regions[:, -1]))
+    )
+    perimeter = set(perimeter) - {0}
+    if len(perimeter) != len(arcs) + 1:
+        return None
+    inside_labels = set()
+    outside_labels = set()
+    for _, _, _, points, half_width in arcs:
+        pair = _foil_adjacent_regions(regions, points, half_width, center, quadratic)
+        if pair is None:
+            return None
+        inside, outside = pair
+        inside_labels.add(inside)
+        outside_labels.add(outside)
+    if (
+        len(inside_labels) != 1
+        or len(outside_labels) != len(arcs)
+        or inside_labels | outside_labels != perimeter
+    ):
+        return None
+
+    # The fitted rim only validates orientation. Pixels are filled in observed
+    # detector-connected caps, subject to a second geometric check at the rim.
+    y, x = np.ogrid[: mask.shape[0], : mask.shape[1]]
+    y = y - center[0]
+    x = x - center[1]
+    exterior = (
+        quadratic[0, 0] * y**2 + 2 * quadratic[0, 1] * y * x + quadratic[1, 1] * x**2
+        >= 1
+    )
+    addition = np.isin(regions, list(outside_labels))
+    for bridge in bridges:
+        addition[bridge] = True
+    addition &= exterior
+    return addition if np.any(addition & ~mask) else None
+
+
+def _fill_shared_hole(mask, components, fragments):
+    """Recognize disjoint edge fragments of a shared circular or tilted foil hole."""
+    import numpy as np
+
+    arcs = []
+    for index, bounds, contacts in fragments:
+        start, stop = (np.asarray(point) for _, _, point, _ in contacts)
+        span = np.linalg.norm(stop - start)
+        if span < max(9, 0.03 * min(mask.shape)):
+            continue
+        if any(width > 0.25 * mask.shape[1 - axis] for axis, _, _, width in contacts):
+            return None
+        actual_gap = max(abs(point[axis] - wall) for axis, wall, point, _ in contacts)
+        if span <= 3 * actual_gap:
+            return None
+        component = components[bounds] == index
+        sampled = _foil_arc_samples(component, bounds, contacts)
+        if sampled is None:
+            return None
+        points, half_width = sampled
+        arcs.append((component, bounds, contacts, points, half_width))
+    if not 2 <= len(arcs) <= 4:
+        return None
+
+    for center, quadratic in _foil_models(
+        np.concatenate([arc[3] for arc in arcs]), mask.shape
+    ):
+        if _foil_model_matches(arcs, center, quadratic):
+            addition = _foil_shared_caps(mask, arcs, center, quadratic)
+            if addition is not None:
+                return addition
+    return None
+
+
+def find_carbon_fill(mask, *, edge_gap_fraction=0.025, min_bow_fraction=0.025):
+    """Return new convex-side pixels and an audit reason for a 2D carbon/gold mask.
+
+    Edge gap is a fraction of the short detector side. Minimum bow is a
+    fraction of the endpoint chord length. Existing foreground is never
+    included in the returned addition.
+    """
+
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    mask = np.asarray(mask, dtype=bool)
+    if mask.ndim != 2 or not all(mask.shape):
+        raise ValueError("The carbon/gold mask must be a nonempty 2D array")
+    if not 0 <= edge_gap_fraction < 0.5 or not 0 < min_bow_fraction < 0.5:
+        raise ValueError("Edge gap and minimum bow must be fractions below 0.5")
+
+    gap = int(edge_gap_fraction * min(mask.shape))
+    edge_width = gap + 1
+    edge_bands = (
+        mask[:edge_width],
+        mask[-edge_width:],
+        mask[:, :edge_width],
+        mask[:, -edge_width:],
+    )
+    if sum(band.any() for band in edge_bands) < 2:
+        return np.zeros_like(mask), "no_two_edge_crescent"
+
+    components, count = ndi.label(mask, structure=np.ones((3, 3), dtype=bool))
+    fragments = []
+    other_edge_components = []
+    for index, bounds in enumerate(ndi.find_objects(components, max_label=count), 1):
+        nearby_edges = sum(
+            (bound.start <= gap) + (length - bound.stop <= gap)
+            for bound, length in zip(bounds, mask.shape)
+        )
+        if nearby_edges > 2:
+            other_edge_components.append((index, bounds))
+        if nearby_edges != 2:
+            continue
+        component = components[bounds] == index
+        contacts = _carbon_edge_contacts(component, bounds, mask.shape, gap)
+        fragments.append((index, bounds, contacts))
+
+    addition, reason = None, "no_two_edge_crescent"
+    if len(fragments) > 1:
+        addition = _fill_shared_hole(mask, components, fragments)
+    if addition is None:
+        accepted = None
+        for index, bounds, contacts in fragments:
+            candidate, status = _carbon_component_fill(
+                components[bounds] == index,
+                bounds,
+                mask.shape,
+                contacts,
+                min_bow_fraction,
+            )
+            if candidate is None:
+                reason = status
+                continue
+            if accepted is not None:
+                return np.zeros_like(mask), "multiple_crescents"
+            addition, accepted = candidate, index
+        if addition is None:
+            return np.zeros_like(mask), reason
+
+        # An unresolved second rim inside the proposed cap may delimit a different hole.
+        minimum_span = max(12, 0.10 * min(mask.shape))
+        for index, bounds, contacts in fragments:
+            if (
+                index == accepted
+                or math.dist(contacts[0][2], contacts[1][2]) < minimum_span
+            ):
+                continue
+            if np.any(addition[bounds] & (components[bounds] == index)):
+                return np.zeros_like(mask), "multiple_crescents"
+
+    if any(
+        np.any(addition[bounds] & (components[bounds] == index))
+        for index, bounds in other_edge_components
+    ):
+        return np.zeros_like(mask), "ambiguous_multi_edge_rim"
+
+    # Ice enclosed by a separate closed rim can lie inside a candidate cap.
+    protected = ndi.binary_fill_holes(mask) if count > 1 else mask
+    addition &= ~protected
+    if not addition.any():
+        return addition, "no_exterior_to_fill"
+    return addition, "filled"
+
+
+def uid(value, prefix):
+    match = re.fullmatch(rf"{prefix}?([0-9]+)", value.strip(), re.IGNORECASE)
+    if not match:
+        raise argparse.ArgumentTypeError(f"Use a {prefix} UID such as {prefix}42.")
+    return f"{prefix}{int(match[1])}"
+
+
+def endpoint(value):
+    job, separator, output = value.partition(":")
+    if separator and not output.strip():
+        raise argparse.ArgumentTypeError("Specify JOB or JOB:OUTPUT.")
+    return uid(job, "J"), output.strip() or None
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "project",
+        type=lambda value: uid(value, "P"),
+        help="CryoSPARC project UID, such as P1",
+    )
+    parser.add_argument(
+        "workspace",
+        type=lambda value: uid(value, "W"),
+        help="Workspace for the new External job, such as W1",
+    )
+    parser.add_argument(
+        "source",
+        type=endpoint,
+        metavar="JOB[:OUTPUT]",
+        help="Exposure job with annotation_blob. Prefers the micrographs output.",
+    )
+    parser.add_argument(
+        "--instance-info",
+        type=Path,
+        help="Connection JSON, defaults to ~/instance_info.json if present",
+    )
+    parser.add_argument(
+        "--project-dir",
+        type=Path,
+        help="Local mount of the CryoSPARC project directory",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Analyze the original masks without creating a job",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        metavar="CSV",
+        help="Write a CSV of inspected exposures to this new file. Published jobs include a CSV.",
+    )
+    parser.add_argument(
+        "--micrograph",
+        action="append",
+        default=[],
+        metavar="UID_OR_FILENAME",
+        help="Inspect only this exposure UID or exact micrograph filename. Repeat to select several.",
+    )
+    parser.add_argument(
+        "--extrinsic-ice-edge",
+        action="append",
+        default=[],
+        metavar="UID_OR_FILENAME",
+        help="Select an exposure whose visually confirmed support edge is labeled extrinsic ice. "
+        "Use that label to find the edge and backfill with carbon/gold. Repeat as needed.",
+    )
+    parser.add_argument(
+        "--max-exposures",
+        type=int,
+        metavar="N",
+        help="Consider at most N selected rows in input order before applying the area cutoff. "
+        "Publishing retains all source exposures.",
+    )
+    parser.add_argument(
+        "--min-carbon-gold-percent",
+        type=float,
+        default=2.0,
+        metavar="PERCENT",
+        help="Require carbon/gold to cover more than this percentage of the label grid (default %(default)g%%). "
+        "Explicit --extrinsic-ice-edge selections bypass this threshold.",
+    )
+    parser.add_argument(
+        "--edge-gap-fraction",
+        type=float,
+        default=0.025,
+        metavar="FRACTION",
+        help="Maximum end gap to an edge, relative to the shorter detector dimension (default 0.025)",
+    )
+    parser.add_argument(
+        "--min-bow-fraction",
+        type=float,
+        default=0.025,
+        metavar="FRACTION",
+        help="Minimum bow for a single crescent, relative to its span between detector edges (default 0.025)",
+    )
+    args = parser.parse_args(argv)
+    if args.max_exposures is not None and args.max_exposures < 1:
+        parser.error("--max-exposures must be positive.")
+    if not 0 <= args.min_carbon_gold_percent <= 100:
+        parser.error("--min-carbon-gold-percent must be between 0 and 100.")
+    if not 0 <= args.edge_gap_fraction <= 0.1:
+        parser.error("--edge-gap-fraction must be between 0 and 0.1.")
+    if not 0 < args.min_bow_fraction <= 0.25:
+        parser.error("--min-bow-fraction must be greater than 0 and at most 0.25.")
+    return args
+
+
+def connect(instance_info):
+    from cryosparc.errors import APIError
+    from cryosparc.tools import CryoSPARC
+
+    path = (instance_info or Path.home() / "instance_info.json").expanduser()
+    info = {}
+    if instance_info or path.is_file():
+        try:
+            info = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise RuntimeError(
+                f"Could not read CryoSPARC connection JSON from {path}."
+            ) from None
+        if not isinstance(info, dict):
+            raise ValueError(f"Expected a JSON object in {path}.")
+    try:
+        cs = CryoSPARC(**info)
+        connected = cs.test_connection()
+    except (APIError, OSError, RuntimeError, TypeError, ValueError):
+        connected = False
+    if not connected:
+        raise RuntimeError(
+            "Could not connect to CryoSPARC. Check your instance-info JSON or cryosparc-tools login."
+        )
+    return cs
+
+
+def select_output(job, name):
+    matches = {}
+    for key, spec in job.outputs.items():
+        slots = {slot.name: slot.dtype for slot in (*spec.slots, *spec.results)}
+        if spec.type == "exposure" and spec.num_items != 0 and ANNOTATION in slots:
+            matches[key] = slots
+    if name is None:
+        if "micrographs" in matches:
+            name = "micrographs"
+        elif len(matches) == 1:
+            name = next(iter(matches))
+    if name not in matches:
+        choices = ", ".join(f"{job.uid}:{key}" for key in matches)
+        detail = (
+            f"Available annotated exposures are {choices}."
+            if choices
+            else "No annotated exposure outputs found."
+        )
+        raise ValueError(f"Select JOB:OUTPUT from {job.uid}. {detail}")
+    return name, matches[name]
+
+
+def stored_text(value):
+    return os.fsdecode(value) if isinstance(value, (str, bytes, os.PathLike)) else ""
+
+
+def status(message):
+    global STDOUT_AVAILABLE
+    if STDOUT_AVAILABLE:
+        try:
+            print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+        except OSError:
+            STDOUT_AVAILABLE = False
+
+
+def normalized_label_names(value):
+    return [
+        re.sub(r"[^a-z0-9]+", "", name.lower())
+        for name in stored_text(value).split(",")
+    ]
+
+
+def label_ids(value):
+    names = normalized_label_names(value)
+    carbon = [
+        index
+        for index, name in enumerate(names)
+        if name in {"carbongold", "goldcarbon"}
+    ]
+    background = [
+        index
+        for index, name in enumerate(names)
+        if name in {"nolabel", "background", "unlabeled", "unlabelled"}
+    ]
+    if len(carbon) == len(background) == 1:
+        return carbon[0], background[0], len(names)
+    return None
+
+
+def native_junk_areas(source, exposures):
+    """Use area statistics from the native job that produced the label arrays."""
+    import numpy as np
+
+    fields = ("junk_stats/junk_area", "junk_stats/label_names", "junk_stats/num_labels")
+    if getattr(source, "type", None) != "junk_detector_v1" or not set(fields) <= set(
+        exposures.fields()
+    ):
+        return None
+    areas, names, counts = (np.asarray(exposures[field]) for field in fields)
+    if (
+        areas.ndim != 2
+        or areas.dtype.kind != "f"
+        or names.ndim != 1
+        or counts.ndim != 1
+    ):
+        return None
+    valid = ((areas >= 0) & (areas <= 1)).all(axis=1) & np.isclose(
+        areas.sum(axis=1), 1, rtol=0, atol=1e-5
+    )
+    return areas, names, counts, valid, np.finfo(areas.dtype).eps
+
+
+def prefilter_percent(junk_areas, row, names, carbon, num_labels, cutoff):
+    """Return the native percentage only when it can safely exclude this row."""
+    areas, stats_names, counts, valid, epsilon = junk_areas
+    if (
+        not valid[row]
+        or counts[row] != num_labels
+        or areas.shape[1] != num_labels
+        or stored_text(stats_names[row]) != stored_text(names)
+    ):
+        return None
+    fraction = float(areas[row, carbon])
+    # Open the label array for an exact count when the stored fraction rounds near the cutoff.
+    if fraction == 0 or (fraction + epsilon) * 100 <= cutoff:
+        return fraction * 100
+    return None
+
+
+def select_rows(exposures, columns, names, limit):
+    if not names:
+        return range(min(len(exposures), limit or len(exposures)))
+    matches = {name: [] for name in names}
+    paths = columns.get("micrograph_blob/path", [""] * len(exposures))
+    for i, (row_uid, path) in enumerate(zip(columns["uid"], paths)):
+        keys = {str(int(row_uid)), Path(stored_text(path).removeprefix(">")).name}
+        for key in matches.keys() & keys:
+            matches[key].append(i)
+    selected = set()
+    for name, rows in matches.items():
+        if len(rows) != 1:
+            raise ValueError(
+                f"Expected one match for micrograph {name!r}, found {len(rows)}. Use the exposure UID."
+            )
+        selected.add(rows[0])
+    return sorted(selected)[:limit]
+
+
+def load_label_grid(project_dir, stored_path, index, expected_shape, num_labels):
+    import numpy as np
+
+    path = project_dir / Path(stored_path.removeprefix(">")).expanduser()
+    labels = np.load(path, mmap_mode="r", allow_pickle=False)
+    if not isinstance(labels, np.ndarray):
+        labels.close()
+        raise TypeError(f"Expected a single NumPy .npy label array in {path}.")
+    if labels.ndim == 3 and 0 <= index < len(labels):
+        labels = labels[index]
+    elif labels.ndim != 2 or index != 0:
+        raise ValueError(
+            f"Invalid label index {index} for {path} with shape {labels.shape}."
+        )
+    if all(expected_shape) and expected_shape != labels.shape:
+        raise ValueError(
+            f"Label grid {path} has shape {labels.shape}, expected {expected_shape}."
+        )
+    if (
+        not labels.size
+        or labels.dtype.kind not in "bui"
+        or labels.min() < 0
+        or labels.max() >= num_labels
+    ):
+        raise ValueError(
+            f"Expected integer labels 0 through {num_labels - 1} in {path}."
+        )
+    return labels
+
+
+def resize_proposal(proposal, shape):
+    """Map the proposed detector region to another grid covering the same field of view."""
+    import numpy as np
+
+    if proposal.shape == shape:
+        return proposal
+    y, x = (
+        np.floor((np.arange(size) + 0.5) * original / size).astype(np.intp)
+        for size, original in zip(shape, proposal.shape)
+    )
+    return proposal[np.ix_(y, x)]
+
+
+def repair_row(
+    project_dir,
+    annotation,
+    row,
+    args,
+    output_dir,
+    record,
+    *,
+    use_extrinsic=False,
+    junk_areas=None,
+):
+    import numpy as np
+
+    def value(field, default):
+        values = annotation.get(f"{ANNOTATION}/{field}")
+        return values[row] if values is not None else default
+
+    full_path = stored_text(value("path", ""))
+    small_path = stored_text(value("path_small", ""))
+    record["mask_path"] = full_path or small_path
+    if not value("is_annotated", True) or not (full_path or small_path):
+        return "no_annotation", {}
+    names = value("label_names", "")
+    ids = label_ids(names)
+    if ids is None:
+        return "no_carbon_gold_label", {}
+    carbon, background, num_labels = ids
+    edge_label = carbon
+    record["edge_label"] = "carbon_gold"
+    if use_extrinsic:
+        record["edge_label"] = "extrinsic_ice"
+        normalized = normalized_label_names(names)
+        if normalized.count("extrinsicice") != 1:
+            return "no_extrinsic_ice_label", {}
+        edge_label = normalized.index("extrinsicice")
+    declared_count = int(value("num_labels", 0))
+    if declared_count and declared_count != num_labels:
+        raise ValueError(
+            f"Label count ({declared_count}) and names disagree in {full_path or small_path}."
+        )
+    primary_suffix = "" if full_path else "_small"
+    index = int(value("idx", 0))
+    shape = tuple(value(f"shape{primary_suffix}", (0, 0)))
+    if (
+        junk_areas is not None
+        and full_path
+        and not use_extrinsic
+        and len(shape) == 2
+        and min(shape) > 0
+    ):
+        percent = prefilter_percent(
+            junk_areas, row, names, carbon, num_labels, args.min_carbon_gold_percent
+        )
+        if percent is not None:
+            record["rows"], record["cols"] = shape
+            record["carbon_gold_percent"] = percent
+            record["carbon_gold_percent_source"] = "junk_stats"
+            if percent == 0:
+                record["carbon_gold_before"] = 0
+                return "no_carbon_gold_pixels", {}
+            return "below_min_carbon_gold_percent", {}
+    labels = load_label_grid(
+        project_dir, full_path or small_path, index, shape, num_labels
+    )
+    edge = labels == edge_label
+    edge_count = np.count_nonzero(edge)
+    record["rows"], record["cols"] = labels.shape
+    record["carbon_gold_before"] = (
+        np.count_nonzero(labels == carbon) if use_extrinsic else edge_count
+    )
+    percent = 100 * (record["carbon_gold_before"] / labels.size)
+    record["carbon_gold_percent"] = percent
+    record["carbon_gold_percent_source"] = "label_grid"
+    if not edge_count:
+        return f"no_{record['edge_label']}_pixels", {}
+    if not use_extrinsic and percent <= args.min_carbon_gold_percent:
+        return "below_min_carbon_gold_percent", {}
+    proposal, reason = find_carbon_fill(
+        edge,
+        edge_gap_fraction=args.edge_gap_fraction,
+        min_bow_fraction=args.min_bow_fraction,
+    )
+    if reason != "filled":
+        return reason, {}
+
+    grids = {primary_suffix: labels}
+    if full_path and small_path:
+        grids["_small"] = load_label_grid(
+            project_dir,
+            small_path,
+            index,
+            tuple(value("shape_small", (0, 0))),
+            num_labels,
+        )
+    additions = {}
+    for suffix, grid in grids.items():
+        change = resize_proposal(proposal, grid.shape) & (grid == background)
+        additions[suffix] = change
+        count_field = (
+            "pixels_added" if suffix == primary_suffix else "small_pixels_added"
+        )
+        record[count_field] = np.count_nonzero(change)
+    if not (record["pixels_added"] or record["small_pixels_added"]):
+        return "no_background_to_fill", {}
+    if output_dir is None:
+        return "filled", {}
+
+    updates = {}
+    for suffix, grid in grids.items():
+        # Keep wider source types and ensure a sparse grid can hold the target label ID.
+        dtype = np.promote_types(grid.dtype, np.min_scalar_type(carbon))
+        new_labels = grid.astype(dtype, copy=True)
+        new_labels[additions[suffix]] = carbon
+        target = output_dir / f"{record['uid']}_carbon_gold{suffix}.npy"
+        with target.open("xb") as handle:
+            np.save(handle, new_labels, allow_pickle=False)
+        updates[f"{ANNOTATION}/path{suffix}"] = target.relative_to(
+            project_dir
+        ).as_posix()
+    if f"{ANNOTATION}/idx" in annotation:
+        updates[f"{ANNOTATION}/idx"] = 0
+    return "filled", updates
+
+
+def scan(
+    project_dir,
+    exposures,
+    rows,
+    args,
+    *,
+    extrinsic_rows=frozenset(),
+    junk_areas=None,
+    output_dir=None,
+    job=None,
+):
+    import numpy as np
+
+    annotation = exposures.filter_fields(
+        lambda field: field.startswith(f"{ANNOTATION}/"), copy=True
+    )
+    columns = {key: np.asarray(annotation[key]) for key in annotation.fields()}
+    paths = (
+        np.asarray(exposures["micrograph_blob/path"])
+        if "micrograph_blob/path" in exposures.fields()
+        else None
+    )
+    reports = []
+    started = updated = time.monotonic()
+    progress = (
+        job.log(f"Inspecting 0/{len(rows):,} exposures.", name="script_progress")
+        if job is not None
+        else None
+    )
+    for count, row in enumerate(rows, start=1):
+        record = {
+            "uid": int(columns["uid"][row]),
+            "micrograph": stored_text(paths[row]) if paths is not None else "",
+            "pixels_added": 0,
+            "small_pixels_added": 0,
+        }
+        try:
+            record["status"], changes = repair_row(
+                project_dir,
+                columns,
+                row,
+                args,
+                output_dir,
+                record,
+                use_extrinsic=row in extrinsic_rows,
+                junk_areas=junk_areas,
+            )
+        except (OSError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Exposure {record['uid']} ({record['micrograph'] or record.get('mask_path')}): {error}"
+            ) from error
+        for key, value in changes.items():
+            annotation[key][row] = value
+        reports.append(record)
+        now = time.monotonic()
+        if now - updated >= 10 or count == len(rows):
+            elapsed = max(now - started, 1e-6)
+            eta = elapsed * (len(rows) - count) / count
+            line = (
+                f"Inspected {count:,}/{len(rows):,} exposures in {elapsed:.1f} s "
+                f"({count / elapsed:.1f}/s, ETA {eta / 60:.1f} min)."
+            )
+            status(line)
+            if job is not None:
+                job.log(line, id=progress)
+            updated = now
+    return annotation, reports
+
+
+def write_report(path, reports):
+    with path.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, REPORT_FIELDS)
+        writer.writeheader()
+        writer.writerows(reports)
+
+
+def report_summary(reports):
+    counts = Counter(row["status"] for row in reports)
+    changed = counts.pop("filled", 0)
+    skipped = ", ".join(
+        f"{reason.replace('_', ' ')} {count:,}"
+        for reason, count in sorted(counts.items())
+    )
+    summary = f"Filled {changed:,} of {len(reports):,} inspected masks."
+    if skipped:
+        summary += f" Skipped {skipped}."
+    prefiltered = sum(
+        row.get("carbon_gold_percent_source") == "junk_stats" for row in reports
+    )
+    if prefiltered:
+        summary += f" Native area statistics avoided {prefiltered:,} mask opens."
+    return summary
+
+
+def verify_output(project, job_uid, exposures, annotations):
+    import numpy as np
+
+    actual = project.find_job(job_uid).load_output("micrographs")
+    actual_fields = set(actual.fields())
+    for dataset in (exposures, annotations):
+        for field in dataset.fields():
+            slot = field.partition("/")[0]
+            if dataset is exposures and (slot == ANNOTATION or slot in STALE_SLOTS):
+                continue
+            expected = np.asarray(dataset[field])
+            if field not in actual_fields or not np.array_equal(
+                expected,
+                np.asarray(actual[field]),
+                equal_nan=expected.dtype.kind in "fc",
+            ):
+                raise RuntimeError(
+                    f"Published exposure field {field} differs from the expected values."
+                )
+
+
+def run(args):
+    import numpy as np
+
+    # Check processing dependencies before creating a job, while keeping --help independent of them.
+    import_module("scipy.ndimage")
+    if args.report is not None and (
+        args.report.exists() or not args.report.parent.is_dir()
+    ):
+        raise ValueError(
+            f"--report needs a new file path in an existing directory, got {args.report}."
+        )
+    status(f"Connecting to CryoSPARC {args.project}/{args.workspace}.")
+    cs = connect(args.instance_info)
+    project = cs.find_project(args.project)
+    project.find_workspace(args.workspace)
+    project_dir = Path(args.project_dir or project.dir).expanduser().resolve()
+    if not project_dir.is_dir():
+        raise ValueError(
+            f"Project directory {project_dir} is unavailable. Use --project-dir or run on the project host."
+        )
+    source = project.find_job(args.source[0])
+    name, slots = select_output(source, args.source[1])
+    exposures = source.load_output(name)
+    fields = set(exposures.fields())
+    required = {f"{ANNOTATION}/label_names"}
+    if not required <= fields or not fields.intersection(
+        {f"{ANNOTATION}/path", f"{ANNOTATION}/path_small"}
+    ):
+        raise ValueError(
+            f"{source.uid}:{name} needs annotation label names and a full or small label path."
+        )
+    columns = {
+        field: np.asarray(exposures[field])
+        for field in ("uid", "micrograph_blob/path")
+        if field in fields
+    }
+    if len(np.unique(columns["uid"])) != len(exposures):
+        raise ValueError(f"{source.uid}:{name} has duplicate exposure UIDs.")
+    rows = select_rows(
+        exposures,
+        columns,
+        args.micrograph + args.extrinsic_ice_edge,
+        args.max_exposures,
+    )
+    extrinsic_rows = (
+        set(select_rows(exposures, columns, args.extrinsic_ice_edge, None))
+        if args.extrinsic_ice_edge
+        else set()
+    )
+    junk_areas = native_junk_areas(source, exposures)
+    summary = (
+        f"Inspecting {len(rows):,} of {len(exposures):,} exposures from {source.uid}:{name}. "
+        f"Carbon/gold area must exceed {args.min_carbon_gold_percent:g}%. "
+        f"Maximum edge gap {args.edge_gap_fraction:.1%}, minimum bow {args.min_bow_fraction:.1%}."
+    )
+    status(summary)
+    if args.dry_run:
+        _, reports = scan(
+            project_dir,
+            exposures,
+            rows,
+            args,
+            extrinsic_rows=extrinsic_rows,
+            junk_areas=junk_areas,
+        )
+        if args.report is not None:
+            write_report(args.report, reports)
+        status(report_summary(reports))
+        return None
+
+    job = project.create_external_job(
+        args.workspace, title="Backfill carbon/gold junk masks"
+    )
+    status(f"Created External job {project.uid}/{job.uid}.")
+    job.add_input(
+        type="exposure",
+        name="exposures",
+        min=1,
+        max=1,
+        slots=[
+            {"name": key, "dtype": dtype, "required": key == ANNOTATION}
+            for key, dtype in slots.items()
+            if key not in STALE_SLOTS
+        ],
+    )
+    if (
+        job.connect(
+            target_input="exposures", source_job_uid=source.uid, source_output=name
+        )
+        is False
+    ):
+        raise RuntimeError(f"Could not connect {source.uid}:{name} to {job.uid}.")
+    job.add_output(
+        type="exposure",
+        name="micrographs",
+        slots=[{"name": ANNOTATION, "dtype": slots[ANNOTATION]}],
+        passthrough="exposures",
+    )
+    with job.run():
+        job.log(summary)
+        output_dir = project_dir / job.uid / "carbon_gold_labels"
+        output_dir.mkdir()
+        annotations, reports = scan(
+            project_dir,
+            exposures,
+            rows,
+            args,
+            extrinsic_rows=extrinsic_rows,
+            junk_areas=junk_areas,
+            output_dir=output_dir,
+            job=job,
+        )
+        write_report(output_dir.parent / "carbon_gold_backfill.csv", reports)
+        job.log(report_summary(reports))
+        job.save_output("micrographs", annotations)
+    verify_output(project, job.uid, exposures, annotations)
+    if args.report is not None:
+        write_report(args.report, reports)
+    status(f"Verified {project.uid}/{job.uid}:micrographs. {report_summary(reports)}")
+    return job.uid
+
+
+def main():
+    try:
+        run(parse_args())
+    except ImportError as error:
+        print(
+            f"Error: {error}. Install NumPy, SciPy, and the cryosparc-tools release matching your server.",
+            file=sys.stderr,
+        )
+        return 1
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
