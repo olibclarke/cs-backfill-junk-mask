@@ -22,4 +22,4 @@ Omit `--dry-run` to create a CryoSPARC External job. Connect its `micrographs` o
 
 ## Timing
 
-An earlier carbon/gold-only CPU benchmark on 34,673 micrographs took about **7 s at 2%**, **11–20 s at 0.5%**, and **2–2½ min at 0%**, including about 6 s of CryoSPARC setup. The current script pools junk categories, and its timing depends on how many masks it opens and what is cached.
+At the default 2% cutoff, total-junk statistics skipped 29,043 of 34,673 primary masks without opening their files. The first serial CPU dry run took **4 min 45 s**. Repeat runs took **31 s** serial or **21 s** with the default four workers, including about 6 s of CryoSPARC setup. File caching and storage speed affect runtime.

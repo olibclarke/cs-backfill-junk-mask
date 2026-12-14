@@ -31,9 +31,10 @@ import os
 import re
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
-from itertools import combinations
+from itertools import combinations, islice
 from pathlib import Path
 
 ANNOTATION = "annotation_blob"
@@ -685,6 +686,12 @@ def parse_args(argv=None):
         "Publishing retains all source exposures.",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Concurrent mask readers (default %(default)s). Use 1 for serial processing.",
+    )
+    parser.add_argument(
         "--min-rim-percent",
         type=float,
         default=2.0,
@@ -714,6 +721,8 @@ def parse_args(argv=None):
     args = parser.parse_intermixed_args(argv)
     if args.max_exposures is not None and args.max_exposures < 1:
         parser.error("--max-exposures must be positive.")
+    if args.workers < 1:
+        parser.error("--workers must be positive.")
     if not 0 <= args.min_rim_percent <= 100:
         parser.error("--min-rim-percent must be between 0 and 100.")
     if not 0 <= args.edge_gap_fraction <= 0.1:
@@ -1116,6 +1125,22 @@ def repair_row(
     return "filled", updates
 
 
+def inspect_in_order(rows, inspect, workers):
+    """Keep a bounded queue of repairs and yield results in exposure order."""
+    if workers == 1:
+        yield from map(inspect, rows)
+        return
+    rows = iter(rows)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque(pool.submit(inspect, row) for row in islice(rows, 2 * workers))
+        for row in rows:
+            result = pending.popleft().result()
+            pending.append(pool.submit(inspect, row))
+            yield result
+        while pending:
+            yield pending.popleft().result()
+
+
 def scan(
     project_dir,
     exposures,
@@ -1131,7 +1156,7 @@ def scan(
     annotation = exposures.filter_fields(
         lambda field: field.partition("/")[0] in {ANNOTATION, JUNK_PARAMS}, copy=True
     )
-    columns = {key: np.asarray(annotation[key]) for key in annotation.fields()}
+    columns = {key: np.asarray(exposures[key]) for key in annotation.fields()}
     paths = (
         np.asarray(exposures["micrograph_blob/path"])
         if "micrograph_blob/path" in exposures.fields()
@@ -1144,7 +1169,8 @@ def scan(
         if job is not None
         else None
     )
-    for count, row in enumerate(rows, start=1):
+
+    def inspect(row):
         record = {
             "uid": int(columns["uid"][row]),
             "micrograph": stored_text(paths[row]) if paths is not None else "",
@@ -1165,6 +1191,11 @@ def scan(
             raise ValueError(
                 f"Exposure {record['uid']} ({record['micrograph'] or record.get('mask_path')}): {error}"
             ) from error
+        return row, record, changes
+
+    for count, (row, record, changes) in enumerate(
+        inspect_in_order(rows, inspect, args.workers), start=1
+    ):
         for key, value in changes.items():
             annotation[key][row] = value
         reports.append(record)
