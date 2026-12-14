@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-r"""Backfill CryoSPARC carbon/gold junk labels outside partially visible holes.
+r"""Backfill CryoSPARC junk masks outside partially visible foil holes.
 
-Give an exposure output carrying native junk annotations. The script fills
-background on the convex side of a curved carbon/gold band spanning two detector
-edges. Several bands that trace the same hole are handled automatically. The
+Give an exposure output carrying native junk annotations. The script pools all
+junk classes and fills background on the convex side of a rim spanning two
+detector edges. Several bands that trace the same hole are handled automatically. The
 script publishes a new External job with the original exposures and repaired labels.
 
 Requires CryoSPARC 5.1+, Python 3.10+, NumPy, SciPy, cryosparc-tools matching
 the server, and access to the CryoSPARC project directory. This tool runs on
 the CPU. Inspect proposed changes with a dry run.
 
-    python cs_backfill_junk_fill.py P1 W1 J123:exposures \
+    python cs_backfill_junk_fill.py j123 \
         --max-exposures 100 --dry-run --report backfill.csv
 
+Add PROJECT and WORKSPACE before JOB, or :OUTPUT after JOB, to select an
+ambiguous project, destination workspace, or output directly.
 Omit --dry-run to publish. Connect the new micrographs output to a junk-aware
-job and enable Use junk mask. The source settings must include carbon/gold.
-Use --min-carbon-gold-percent to override the default 2% area cutoff.
+job and enable Use junk mask. Use --min-rim-percent to override the minimum
+matched rim area of 2% of the label grid.
 Direct Junk Detector outputs can screen exposures using their stored label areas.
-For an exposure where you have visually confirmed the detector mislabeled the
-support edge as extrinsic ice, select it with --extrinsic-ice-edge UID.
 """
 
 from __future__ import annotations
@@ -33,21 +33,23 @@ import sys
 import time
 from collections import Counter
 from importlib import import_module
+from itertools import combinations
 from pathlib import Path
 
 ANNOTATION = "annotation_blob"
+JUNK_PARAMS = "junk_mask_params"
 STALE_SLOTS = {"junk_stats"}
 REPORT_FIELDS = (
     "uid",
     "micrograph",
     "status",
-    "edge_label",
     "mask_path",
     "rows",
     "cols",
-    "carbon_gold_before",
-    "carbon_gold_percent",
-    "carbon_gold_percent_source",
+    "junk_percent",
+    "junk_percent_source",
+    "rim_pixels",
+    "rim_percent",
     "pixels_added",
     "small_pixels_added",
 )
@@ -463,6 +465,7 @@ def _fill_shared_hole(mask, components, fragments):
     import numpy as np
 
     arcs = []
+    rim_indices = []
     for index, bounds, contacts in fragments:
         start, stop = (np.asarray(point) for _, _, point, _ in contacts)
         span = np.linalg.norm(stop - start)
@@ -479,6 +482,7 @@ def _fill_shared_hole(mask, components, fragments):
             return None
         points, half_width = sampled
         arcs.append((component, bounds, contacts, points, half_width))
+        rim_indices.append(index)
     if not 2 <= len(arcs) <= 4:
         return None
 
@@ -488,12 +492,19 @@ def _fill_shared_hole(mask, components, fragments):
         if _foil_model_matches(arcs, center, quadratic):
             addition = _foil_shared_caps(mask, arcs, center, quadratic)
             if addition is not None:
-                return addition
+                return addition, rim_indices
     return None
 
 
-def find_carbon_fill(mask, *, edge_gap_fraction=0.025, min_bow_fraction=0.025):
-    """Return new convex-side pixels and an audit reason for a 2D carbon/gold mask.
+def find_carbon_fill(
+    mask,
+    *,
+    edge_gap_fraction=0.025,
+    min_bow_fraction=0.025,
+    min_rim_percent=0,
+    match=None,
+):
+    """Return new convex-side pixels and an audit reason for a 2D junk mask.
 
     Edge gap is a fraction of the short detector side. Minimum bow is a
     fraction of the endpoint chord length. Existing foreground is never
@@ -538,7 +549,9 @@ def find_carbon_fill(mask, *, edge_gap_fraction=0.025, min_bow_fraction=0.025):
 
     addition, reason = None, "no_two_edge_crescent"
     if len(fragments) > 1:
-        addition = _fill_shared_hole(mask, components, fragments)
+        shared = _fill_shared_hole(mask, components, fragments)
+        if shared is not None:
+            addition, rim_indices = shared
     if addition is None:
         accepted = None
         for index, bounds, contacts in fragments:
@@ -557,6 +570,7 @@ def find_carbon_fill(mask, *, edge_gap_fraction=0.025, min_bow_fraction=0.025):
             addition, accepted = candidate, index
         if addition is None:
             return np.zeros_like(mask), reason
+        rim_indices = [accepted]
 
         # An unresolved second rim inside the proposed cap may delimit a different hole.
         minimum_span = max(12, 0.10 * min(mask.shape))
@@ -577,6 +591,16 @@ def find_carbon_fill(mask, *, edge_gap_fraction=0.025, min_bow_fraction=0.025):
 
     # Ice enclosed by a separate closed rim can lie inside a candidate cap.
     protected = ndi.binary_fill_holes(mask) if count > 1 else mask
+    if min_rim_percent or match is not None:
+        rim = np.isin(components, rim_indices)
+        rim_pixels = int(np.count_nonzero(rim))
+        rim_percent = 100 * (rim_pixels / mask.size)
+        if match is not None:
+            match.update(rim_pixels=rim_pixels, rim_percent=rim_percent)
+        if rim_percent < min_rim_percent:
+            return np.zeros_like(mask), "below_min_rim_percent"
+        if match is not None:
+            match["confirmed_region"] = rim | (addition & (mask | ~protected))
     addition &= ~protected
     if not addition.any():
         return addition, "no_exterior_to_fill"
@@ -603,19 +627,21 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "project",
+        nargs="?",
         type=lambda value: uid(value, "P"),
-        help="CryoSPARC project UID, such as P1",
+        help="Project UID, such as P1. Omit to look up the job across accessible projects.",
     )
     parser.add_argument(
         "workspace",
+        nargs="?",
         type=lambda value: uid(value, "W"),
-        help="Workspace for the new External job, such as W1",
+        help="Destination workspace, such as W1. Defaults to the source job's workspace when unique.",
     )
     parser.add_argument(
         "source",
         type=endpoint,
         metavar="JOB[:OUTPUT]",
-        help="Exposure job with annotation_blob. Prefers the micrographs output.",
+        help="Job number, such as j123. Add :OUTPUT to select an annotated exposure output explicitly.",
     )
     parser.add_argument(
         "--instance-info",
@@ -647,11 +673,9 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--extrinsic-ice-edge",
+        dest="micrograph",
         action="append",
-        default=[],
-        metavar="UID_OR_FILENAME",
-        help="Select an exposure whose visually confirmed support edge is labeled extrinsic ice. "
-        "Use that label to find the edge and backfill with carbon/gold. Repeat as needed.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--max-exposures",
@@ -661,12 +685,17 @@ def parse_args(argv=None):
         "Publishing retains all source exposures.",
     )
     parser.add_argument(
-        "--min-carbon-gold-percent",
+        "--min-rim-percent",
         type=float,
         default=2.0,
         metavar="PERCENT",
-        help="Require carbon/gold to cover more than this percentage of the label grid (default %(default)g%%). "
-        "Explicit --extrinsic-ice-edge selections bypass this threshold.",
+        help="Minimum coverage of the qualifying rim on the primary label grid (default %(default)g%%).",
+    )
+    parser.add_argument(
+        "--min-carbon-gold-percent",
+        dest="min_rim_percent",
+        type=float,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--edge-gap-fraction",
@@ -682,11 +711,11 @@ def parse_args(argv=None):
         metavar="FRACTION",
         help="Minimum bow for a single crescent, relative to its span between detector edges (default 0.025)",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
     if args.max_exposures is not None and args.max_exposures < 1:
         parser.error("--max-exposures must be positive.")
-    if not 0 <= args.min_carbon_gold_percent <= 100:
-        parser.error("--min-carbon-gold-percent must be between 0 and 100.")
+    if not 0 <= args.min_rim_percent <= 100:
+        parser.error("--min-rim-percent must be between 0 and 100.")
     if not 0 <= args.edge_gap_fraction <= 0.1:
         parser.error("--edge-gap-fraction must be between 0 and 0.1.")
     if not 0 < args.min_bow_fraction <= 0.25:
@@ -721,17 +750,82 @@ def connect(instance_info):
     return cs
 
 
-def select_output(job, name):
+def compatible_outputs(job):
     matches = {}
     for key, spec in job.outputs.items():
         slots = {slot.name: slot.dtype for slot in (*spec.slots, *spec.results)}
         if spec.type == "exposure" and spec.num_items != 0 and ANNOTATION in slots:
-            matches[key] = slots
+            matches[key] = (slots, spec.num_items)
+    return matches
+
+
+def choose_option(prompt, choices, explicit_hint):
+    if len(choices) == 1:
+        return next(iter(choices))
+    if not sys.stdin.isatty():
+        raise ValueError(f"{prompt} from {', '.join(choices)}. {explicit_hint}")
+    print(f"{prompt}.", flush=True)
+    keys = list(choices)
+    for index, (key, label) in enumerate(choices.items(), 1):
+        detail = f"  {label}" if label else ""
+        print(f"  {index}. {key}{detail}", flush=True)
+    while True:
+        try:
+            answer = input("Enter a number or ID (Enter to cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if not answer:
+            raise ValueError("Selection cancelled.")
+        if answer in choices:
+            return answer
+        if answer.upper() in choices:
+            return answer.upper()
+        if answer.isdecimal() and 1 <= int(answer) <= len(keys):
+            return keys[int(answer) - 1]
+        print(f"Enter a number from 1 to {len(keys)} or a displayed ID.", flush=True)
+
+
+def find_source_job(cs, job_uid, output_name):
+    from cryosparc.controllers.job import JobController
+
+    candidates = {}
+    after = None
+    limit = 100
+    while models := cs.api.jobs.find(uid=[job_uid], after=after, limit=limit):
+        for model in models:
+            job = JobController(cs, model)
+            outputs = compatible_outputs(job)
+            if outputs and (output_name is None or output_name in outputs):
+                candidates[job.project_uid] = job
+        if len(models) < limit:
+            break
+        after = models[-1].id
+    if not candidates:
+        source = job_uid if output_name is None else f"{job_uid}:{output_name}"
+        raise ValueError(
+            f"No accessible {source} has a matching populated annotated exposure output."
+        )
+    project_uid = choose_option(
+        f"Choose the project containing {job_uid}",
+        {key: job.title for key, job in candidates.items()},
+        f"Pass a project UID before {job_uid}, for example P1 {job_uid}.",
+    )
+    return candidates[project_uid]
+
+
+def select_output(job, name):
+    matches = compatible_outputs(job)
+    if name is None and matches:
+        name = choose_option(
+            f"Choose an annotated exposure output from {job.uid}",
+            {
+                key: f"{count:,} exposures" if count is not None else ""
+                for key, (_, count) in matches.items()
+            },
+            f"Specify {job.uid}:OUTPUT directly.",
+        )
     if name is None:
-        if "micrographs" in matches:
-            name = "micrographs"
-        elif len(matches) == 1:
-            name = next(iter(matches))
+        raise ValueError(f"{job.uid} has no populated annotated exposure outputs.")
     if name not in matches:
         choices = ", ".join(f"{job.uid}:{key}" for key in matches)
         detail = (
@@ -740,7 +834,27 @@ def select_output(job, name):
             else "No annotated exposure outputs found."
         )
         raise ValueError(f"Select JOB:OUTPUT from {job.uid}. {detail}")
-    return name, matches[name]
+    return name, matches[name][0]
+
+
+def select_workspace(project, source):
+    memberships = list(dict.fromkeys(source.model.workspace_uids))
+    if len(memberships) == 1:
+        return memberships[0]
+    workspaces = {
+        workspace.uid: workspace.title
+        for workspace in project.find_workspaces()
+        if not memberships or workspace.uid in memberships
+    }
+    if not workspaces:
+        raise ValueError(
+            f"No accessible destination workspace in {project.uid}. Specify PROJECT WORKSPACE JOB."
+        )
+    return choose_option(
+        f"Choose the destination workspace in {project.uid}",
+        workspaces,
+        "Specify PROJECT WORKSPACE JOB directly.",
+    )
 
 
 def stored_text(value):
@@ -763,20 +877,15 @@ def normalized_label_names(value):
     ]
 
 
-def label_ids(value):
+def background_label(value):
     names = normalized_label_names(value)
-    carbon = [
-        index
-        for index, name in enumerate(names)
-        if name in {"carbongold", "goldcarbon"}
-    ]
     background = [
         index
         for index, name in enumerate(names)
         if name in {"nolabel", "background", "unlabeled", "unlabelled"}
     ]
-    if len(carbon) == len(background) == 1:
-        return carbon[0], background[0], len(names)
+    if len(background) == 1:
+        return background[0], len(names)
     return None
 
 
@@ -803,7 +912,7 @@ def native_junk_areas(source, exposures):
     return areas, names, counts, valid, np.finfo(areas.dtype).eps
 
 
-def prefilter_percent(junk_areas, row, names, carbon, num_labels, cutoff):
+def prefilter_percent(junk_areas, row, names, background, num_labels, cutoff):
     """Return the native percentage only when it can safely exclude this row."""
     areas, stats_names, counts, valid, epsilon = junk_areas
     if (
@@ -813,9 +922,10 @@ def prefilter_percent(junk_areas, row, names, carbon, num_labels, cutoff):
         or stored_text(stats_names[row]) != stored_text(names)
     ):
         return None
-    fraction = float(areas[row, carbon])
+    fractions = areas[row]
+    fraction = float(fractions.sum(dtype="float64") - fractions[background])
     # Open the label array for an exact count when the stored fraction rounds near the cutoff.
-    if fraction == 0 or (fraction + epsilon) * 100 <= cutoff:
+    if fraction == 0 or (fraction + epsilon * num_labels) * 100 < cutoff:
         return fraction * 100
     return None
 
@@ -882,6 +992,53 @@ def resize_proposal(proposal, shape):
     return proposal[np.ix_(y, x)]
 
 
+def find_junk_fill(labels, edge, args, match):
+    """Check the pooled rim first, then try cleaner class combinations if needed."""
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    settings = {
+        "edge_gap_fraction": args.edge_gap_fraction,
+        "min_bow_fraction": args.min_bow_fraction,
+        "min_rim_percent": args.min_rim_percent,
+    }
+    proposal, reason = find_carbon_fill(edge, **settings, match=match)
+    if reason in {"filled", "multiple_crescents", "ambiguous_multi_edge_rim"}:
+        return proposal, reason
+
+    ids, sizes = np.unique(labels[edge], return_counts=True)
+    if len(ids) < 2:
+        return proposal, reason
+    # Native annotations have up to three junk classes. For larger custom
+    # schemas, try single classes without enumerating an exponential search.
+    subset_sizes = range(len(ids) - 1, 0, -1) if len(ids) <= 3 else (1,)
+    protected = ndi.binary_fill_holes(edge)
+    chosen = None
+    for size in subset_sizes:
+        for subset in combinations(zip(ids, sizes), size):
+            if (
+                100 * (sum(area for _, area in subset) / labels.size)
+                < args.min_rim_percent
+            ):
+                continue
+            mask = np.isin(labels, [label for label, _ in subset])
+            details = {}
+            fill, result = find_carbon_fill(mask, **settings, match=details)
+            if result != "filled":
+                continue
+            fill &= ~protected
+            if not fill.any():
+                continue
+            if chosen is not None and not np.array_equal(chosen[0], fill):
+                return np.zeros_like(edge), "ambiguous_junk_rims"
+            if chosen is None:
+                chosen = fill, details
+    if chosen is None:
+        return proposal, reason
+    match.update(chosen[1])
+    return chosen[0], "filled"
+
+
 def repair_row(
     project_dir,
     annotation,
@@ -890,7 +1047,6 @@ def repair_row(
     output_dir,
     record,
     *,
-    use_extrinsic=False,
     junk_areas=None,
 ):
     import numpy as np
@@ -905,18 +1061,10 @@ def repair_row(
     if not value("is_annotated", True) or not (full_path or small_path):
         return "no_annotation", {}
     names = value("label_names", "")
-    ids = label_ids(names)
+    ids = background_label(names)
     if ids is None:
-        return "no_carbon_gold_label", {}
-    carbon, background, num_labels = ids
-    edge_label = carbon
-    record["edge_label"] = "carbon_gold"
-    if use_extrinsic:
-        record["edge_label"] = "extrinsic_ice"
-        normalized = normalized_label_names(names)
-        if normalized.count("extrinsicice") != 1:
-            return "no_extrinsic_ice_label", {}
-        edge_label = normalized.index("extrinsicice")
+        return "no_background_label", {}
+    background, num_labels = ids
     declared_count = int(value("num_labels", 0))
     if declared_count and declared_count != num_labels:
         raise ValueError(
@@ -925,45 +1073,35 @@ def repair_row(
     primary_suffix = "" if full_path else "_small"
     index = int(value("idx", 0))
     shape = tuple(value(f"shape{primary_suffix}", (0, 0)))
-    if (
-        junk_areas is not None
-        and full_path
-        and not use_extrinsic
-        and len(shape) == 2
-        and min(shape) > 0
-    ):
+    if junk_areas is not None and full_path and len(shape) == 2 and min(shape) > 0:
         percent = prefilter_percent(
-            junk_areas, row, names, carbon, num_labels, args.min_carbon_gold_percent
+            junk_areas, row, names, background, num_labels, args.min_rim_percent
         )
         if percent is not None:
             record["rows"], record["cols"] = shape
-            record["carbon_gold_percent"] = percent
-            record["carbon_gold_percent_source"] = "junk_stats"
+            record["junk_percent"] = percent
+            record["junk_percent_source"] = "junk_stats"
             if percent == 0:
-                record["carbon_gold_before"] = 0
-                return "no_carbon_gold_pixels", {}
-            return "below_min_carbon_gold_percent", {}
+                return "no_junk_pixels", {}
+            return "below_min_rim_percent", {}
     labels = load_label_grid(
         project_dir, full_path or small_path, index, shape, num_labels
     )
-    edge = labels == edge_label
-    edge_count = np.count_nonzero(edge)
+    edge = labels != background
+    edge_count = int(np.count_nonzero(edge))
     record["rows"], record["cols"] = labels.shape
-    record["carbon_gold_before"] = (
-        np.count_nonzero(labels == carbon) if use_extrinsic else edge_count
-    )
-    percent = 100 * (record["carbon_gold_before"] / labels.size)
-    record["carbon_gold_percent"] = percent
-    record["carbon_gold_percent_source"] = "label_grid"
+    percent = 100 * (edge_count / labels.size)
+    record["junk_percent"] = percent
+    record["junk_percent_source"] = "label_grid"
     if not edge_count:
-        return f"no_{record['edge_label']}_pixels", {}
-    if not use_extrinsic and percent <= args.min_carbon_gold_percent:
-        return "below_min_carbon_gold_percent", {}
-    proposal, reason = find_carbon_fill(
-        edge,
-        edge_gap_fraction=args.edge_gap_fraction,
-        min_bow_fraction=args.min_bow_fraction,
-    )
+        return "no_junk_pixels", {}
+    if percent < args.min_rim_percent:
+        return "below_min_rim_percent", {}
+    match = {}
+    proposal, reason = find_junk_fill(labels, edge, args, match)
+    for field in ("rim_pixels", "rim_percent"):
+        if field in match:
+            record[field] = match[field]
     if reason != "filled":
         return reason, {}
 
@@ -990,12 +1128,32 @@ def repair_row(
         return "filled", {}
 
     updates = {}
+    involved = set()
+    for grid in grids.values():
+        confirmed = resize_proposal(match["confirmed_region"], grid.shape)
+        involved.update(map(int, np.unique(grid[confirmed])))
+    involved.discard(background)
+    involved = sorted(involved)
+    if not involved:
+        raise ValueError("The matched rim has no usable junk label.")
+    fill_label = involved[0]
+    flag_field = f"{JUNK_PARAMS}/label_is_junk"
+    if flag_field in annotation:
+        flags = np.array(annotation[flag_field][row], copy=True)
+        if flags.ndim != 1 or involved[-1] >= len(flags):
+            raise ValueError(
+                "Junk-mask flags do not cover the labels in the matched rim."
+            )
+        fill_label = next((label for label in involved if flags[label]), fill_label)
+        if not np.all(flags[involved]):
+            flags[involved] = 1
+            updates[flag_field] = flags
     for suffix, grid in grids.items():
         # Keep wider source types and ensure a sparse grid can hold the target label ID.
-        dtype = np.promote_types(grid.dtype, np.min_scalar_type(carbon))
+        dtype = np.promote_types(grid.dtype, np.min_scalar_type(fill_label))
         new_labels = grid.astype(dtype, copy=True)
-        new_labels[additions[suffix]] = carbon
-        target = output_dir / f"{record['uid']}_carbon_gold{suffix}.npy"
+        new_labels[additions[suffix]] = fill_label
+        target = output_dir / f"{record['uid']}_junk{suffix}.npy"
         with target.open("xb") as handle:
             np.save(handle, new_labels, allow_pickle=False)
         updates[f"{ANNOTATION}/path{suffix}"] = target.relative_to(
@@ -1012,7 +1170,6 @@ def scan(
     rows,
     args,
     *,
-    extrinsic_rows=frozenset(),
     junk_areas=None,
     output_dir=None,
     job=None,
@@ -1020,7 +1177,7 @@ def scan(
     import numpy as np
 
     annotation = exposures.filter_fields(
-        lambda field: field.startswith(f"{ANNOTATION}/"), copy=True
+        lambda field: field.partition("/")[0] in {ANNOTATION, JUNK_PARAMS}, copy=True
     )
     columns = {key: np.asarray(annotation[key]) for key in annotation.fields()}
     paths = (
@@ -1050,7 +1207,6 @@ def scan(
                 args,
                 output_dir,
                 record,
-                use_extrinsic=row in extrinsic_rows,
                 junk_areas=junk_areas,
             )
         except (OSError, TypeError, ValueError) as error:
@@ -1092,9 +1248,7 @@ def report_summary(reports):
     summary = f"Filled {changed:,} of {len(reports):,} inspected masks."
     if skipped:
         summary += f" Skipped {skipped}."
-    prefiltered = sum(
-        row.get("carbon_gold_percent_source") == "junk_stats" for row in reports
-    )
+    prefiltered = sum(row.get("junk_percent_source") == "junk_stats" for row in reports)
     if prefiltered:
         summary += f" Native area statistics avoided {prefiltered:,} mask opens."
     return summary
@@ -1105,10 +1259,13 @@ def verify_output(project, job_uid, exposures, annotations):
 
     actual = project.find_job(job_uid).load_output("micrographs")
     actual_fields = set(actual.fields())
+    overridden_slots = {field.partition("/")[0] for field in annotations.fields()}
     for dataset in (exposures, annotations):
         for field in dataset.fields():
             slot = field.partition("/")[0]
-            if dataset is exposures and (slot == ANNOTATION or slot in STALE_SLOTS):
+            if dataset is exposures and (
+                slot in overridden_slots or slot in STALE_SLOTS
+            ):
                 continue
             expected = np.asarray(dataset[field])
             if field not in actual_fields or not np.array_equal(
@@ -1132,17 +1289,25 @@ def run(args):
         raise ValueError(
             f"--report needs a new file path in an existing directory, got {args.report}."
         )
-    status(f"Connecting to CryoSPARC {args.project}/{args.workspace}.")
+    status("Connecting to CryoSPARC.")
     cs = connect(args.instance_info)
-    project = cs.find_project(args.project)
-    project.find_workspace(args.workspace)
+    if args.project is None:
+        source = find_source_job(cs, *args.source)
+        project = cs.find_project(source.project_uid)
+    else:
+        project = cs.find_project(args.project)
+        source = project.find_job(args.source[0])
+    name, slots = select_output(source, args.source[1])
+    workspace = args.workspace
+    if workspace is not None:
+        project.find_workspace(workspace)
+    elif not args.dry_run:
+        workspace = select_workspace(project, source)
     project_dir = Path(args.project_dir or project.dir).expanduser().resolve()
     if not project_dir.is_dir():
         raise ValueError(
             f"Project directory {project_dir} is unavailable. Use --project-dir or run on the project host."
         )
-    source = project.find_job(args.source[0])
-    name, slots = select_output(source, args.source[1])
     exposures = source.load_output(name)
     fields = set(exposures.fields())
     required = {f"{ANNOTATION}/label_names"}
@@ -1162,18 +1327,13 @@ def run(args):
     rows = select_rows(
         exposures,
         columns,
-        args.micrograph + args.extrinsic_ice_edge,
+        args.micrograph,
         args.max_exposures,
-    )
-    extrinsic_rows = (
-        set(select_rows(exposures, columns, args.extrinsic_ice_edge, None))
-        if args.extrinsic_ice_edge
-        else set()
     )
     junk_areas = native_junk_areas(source, exposures)
     summary = (
-        f"Inspecting {len(rows):,} of {len(exposures):,} exposures from {source.uid}:{name}. "
-        f"Carbon/gold area must exceed {args.min_carbon_gold_percent:g}%. "
+        f"Inspecting {len(rows):,} of {len(exposures):,} exposures from {project.uid}/{source.uid}:{name}. "
+        f"Minimum matched rim area {args.min_rim_percent:g}%. "
         f"Maximum edge gap {args.edge_gap_fraction:.1%}, minimum bow {args.min_bow_fraction:.1%}."
     )
     status(summary)
@@ -1183,7 +1343,6 @@ def run(args):
             exposures,
             rows,
             args,
-            extrinsic_rows=extrinsic_rows,
             junk_areas=junk_areas,
         )
         if args.report is not None:
@@ -1191,9 +1350,7 @@ def run(args):
         status(report_summary(reports))
         return None
 
-    job = project.create_external_job(
-        args.workspace, title="Backfill carbon/gold junk masks"
-    )
+    job = project.create_external_job(workspace, title="Backfill junk masks")
     status(f"Created External job {project.uid}/{job.uid}.")
     job.add_input(
         type="exposure",
@@ -1216,24 +1373,27 @@ def run(args):
     job.add_output(
         type="exposure",
         name="micrographs",
-        slots=[{"name": ANNOTATION, "dtype": slots[ANNOTATION]}],
+        slots=[
+            {"name": slot, "dtype": slots[slot]}
+            for slot in (ANNOTATION, JUNK_PARAMS)
+            if slot in slots and any(field.startswith(f"{slot}/") for field in fields)
+        ],
         passthrough="exposures",
     )
     with job.run():
         job.log(summary)
-        output_dir = project_dir / job.uid / "carbon_gold_labels"
+        output_dir = project_dir / job.uid / "junk_labels"
         output_dir.mkdir()
         annotations, reports = scan(
             project_dir,
             exposures,
             rows,
             args,
-            extrinsic_rows=extrinsic_rows,
             junk_areas=junk_areas,
             output_dir=output_dir,
             job=job,
         )
-        write_report(output_dir.parent / "carbon_gold_backfill.csv", reports)
+        write_report(output_dir.parent / "junk_backfill.csv", reports)
         job.log(report_summary(reports))
         job.save_output("micrographs", annotations)
     verify_output(project, job.uid, exposures, annotations)
