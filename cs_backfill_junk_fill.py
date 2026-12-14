@@ -10,11 +10,11 @@ Requires CryoSPARC 5.1+, Python 3.10+, NumPy, SciPy, cryosparc-tools matching
 the server, and access to the CryoSPARC project directory. This tool runs on
 the CPU. Inspect proposed changes with a dry run.
 
-    python cs_backfill_junk_fill.py j123 \
+    python cs_backfill_junk_fill.py P1 W1 j123 \
         --max-exposures 100 --dry-run --report backfill.csv
 
-Add PROJECT and WORKSPACE before JOB, or :OUTPUT after JOB, to select an
-ambiguous project, destination workspace, or output directly.
+Specify the project, destination workspace, and source job. If the job
+has several compatible outputs, choose one when prompted or append :OUTPUT.
 Omit --dry-run to publish. Connect the new micrographs output to a junk-aware
 job and enable Use junk mask. Use --min-rim-percent to override the minimum
 matched rim area of 2% of the label grid.
@@ -627,15 +627,15 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "project",
-        nargs="?",
         type=lambda value: uid(value, "P"),
-        help="Project UID, such as P1. Omit to look up the job across accessible projects.",
+        metavar="PROJECT",
+        help="CryoSPARC project UID, such as P1",
     )
     parser.add_argument(
         "workspace",
-        nargs="?",
         type=lambda value: uid(value, "W"),
-        help="Destination workspace, such as W1. Defaults to the source job's workspace when unique.",
+        metavar="WORKSPACE",
+        help="Destination workspace UID, such as W1",
     )
     parser.add_argument(
         "source",
@@ -785,34 +785,6 @@ def choose_option(prompt, choices, explicit_hint):
         print(f"Enter a number from 1 to {len(keys)} or a displayed ID.", flush=True)
 
 
-def find_source_job(cs, job_uid, output_name):
-    from cryosparc.controllers.job import JobController
-
-    candidates = {}
-    after = None
-    limit = 100
-    while models := cs.api.jobs.find(uid=[job_uid], after=after, limit=limit):
-        for model in models:
-            job = JobController(cs, model)
-            outputs = compatible_outputs(job)
-            if outputs and (output_name is None or output_name in outputs):
-                candidates[job.project_uid] = job
-        if len(models) < limit:
-            break
-        after = models[-1].id
-    if not candidates:
-        source = job_uid if output_name is None else f"{job_uid}:{output_name}"
-        raise ValueError(
-            f"No accessible {source} has a matching populated annotated exposure output."
-        )
-    project_uid = choose_option(
-        f"Choose the project containing {job_uid}",
-        {key: job.title for key, job in candidates.items()},
-        f"Pass a project UID before {job_uid}, for example P1 {job_uid}.",
-    )
-    return candidates[project_uid]
-
-
 def select_output(job, name):
     matches = compatible_outputs(job)
     if name is None and matches:
@@ -835,26 +807,6 @@ def select_output(job, name):
         )
         raise ValueError(f"Select JOB:OUTPUT from {job.uid}. {detail}")
     return name, matches[name][0]
-
-
-def select_workspace(project, source):
-    memberships = list(dict.fromkeys(source.model.workspace_uids))
-    if len(memberships) == 1:
-        return memberships[0]
-    workspaces = {
-        workspace.uid: workspace.title
-        for workspace in project.find_workspaces()
-        if not memberships or workspace.uid in memberships
-    }
-    if not workspaces:
-        raise ValueError(
-            f"No accessible destination workspace in {project.uid}. Specify PROJECT WORKSPACE JOB."
-        )
-    return choose_option(
-        f"Choose the destination workspace in {project.uid}",
-        workspaces,
-        "Specify PROJECT WORKSPACE JOB directly.",
-    )
 
 
 def stored_text(value):
@@ -1289,20 +1241,12 @@ def run(args):
         raise ValueError(
             f"--report needs a new file path in an existing directory, got {args.report}."
         )
-    status("Connecting to CryoSPARC.")
+    status(f"Connecting to CryoSPARC {args.project}/{args.workspace}.")
     cs = connect(args.instance_info)
-    if args.project is None:
-        source = find_source_job(cs, *args.source)
-        project = cs.find_project(source.project_uid)
-    else:
-        project = cs.find_project(args.project)
-        source = project.find_job(args.source[0])
+    project = cs.find_project(args.project)
+    project.find_workspace(args.workspace)
+    source = project.find_job(args.source[0])
     name, slots = select_output(source, args.source[1])
-    workspace = args.workspace
-    if workspace is not None:
-        project.find_workspace(workspace)
-    elif not args.dry_run:
-        workspace = select_workspace(project, source)
     project_dir = Path(args.project_dir or project.dir).expanduser().resolve()
     if not project_dir.is_dir():
         raise ValueError(
@@ -1350,7 +1294,7 @@ def run(args):
         status(report_summary(reports))
         return None
 
-    job = project.create_external_job(workspace, title="Backfill junk masks")
+    job = project.create_external_job(args.workspace, title="Backfill junk masks")
     status(f"Created External job {project.uid}/{job.uid}.")
     job.add_input(
         type="exposure",
