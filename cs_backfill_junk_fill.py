@@ -13,12 +13,17 @@ the CPU. Inspect proposed changes with a dry run.
     python cs_backfill_junk_fill.py P1 W1 j123 \
         --max-exposures 100 --dry-run --report backfill.csv
 
-Specify the project, destination workspace, and source job. If the job
-has several compatible outputs, choose one when prompted or append :OUTPUT.
+Specify the project, destination workspace, and source job. In a terminal,
+give a bare job ID to choose the output (if needed), mask categories and
+minimum region area. Press Enter at both filter prompts to keep all masks.
+Use JOB:OUTPUT for unattended runs. Either filter flag sets filters directly.
 Omit --dry-run to publish. Connect the new micrographs output to a junk-aware
 job and enable Use junk mask. Use --min-rim-percent to override the minimum
 matched rim area of 2% of the label grid.
 Direct Junk Detector outputs can screen exposures using their stored label areas.
+To filter annotations after backfill, use --keep-categories extrinsic-ice and
+--min-component-area-a2 250000. The filter also runs on exposures without a fill.
+After filtering, a second pass repairs gaps left within mixed-category masks.
 """
 
 from __future__ import annotations
@@ -53,6 +58,15 @@ REPORT_FIELDS = (
     "rim_percent",
     "pixels_added",
     "small_pixels_added",
+)
+FILTER_REPORT_FIELDS = (
+    "filter_removed_pixels",
+    "patches_repaired",
+    "patch_pixels_restored",
+    "second_rim_pixels_added",
+    "filter_remaining_pixels",
+    "filter_remaining_components",
+    "filter_changed",
 )
 STDOUT_AVAILABLE = True
 
@@ -622,6 +636,16 @@ def endpoint(value):
     return uid(job, "J"), output.strip() or None
 
 
+def component_area(value):
+    try:
+        area = float(value)
+    except ValueError:
+        area = math.nan
+    if not math.isfinite(area) or area < 0:
+        raise argparse.ArgumentTypeError("Enter a finite, nonnegative area in Å².")
+    return area
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -705,6 +729,20 @@ def parse_args(argv=None):
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--keep-categories",
+        action="append",
+        metavar="CATEGORY[,CATEGORY...]",
+        help="After backfill, keep only these categories on each inspected exposure. "
+        "Use names such as extrinsic-ice, intrinsic-ice, or carbon-gold. Repeat or separate with commas.",
+    )
+    parser.add_argument(
+        "--min-component-area-a2",
+        type=component_area,
+        metavar="AREA",
+        help="After backfill, keep only same-category connected regions strictly larger than AREA in Å². "
+        "Uses the primary annotation grid. Applies to all categories unless --keep-categories is set.",
+    )
+    parser.add_argument(
         "--edge-gap-fraction",
         type=float,
         default=0.025,
@@ -729,6 +767,14 @@ def parse_args(argv=None):
         parser.error("--edge-gap-fraction must be between 0 and 0.1.")
     if not 0 < args.min_bow_fraction <= 0.25:
         parser.error("--min-bow-fraction must be greater than 0 and at most 0.25.")
+    if args.keep_categories is not None:
+        args.keep_categories = frozenset(
+            category
+            for value in args.keep_categories
+            for category in normalized_label_names(value)
+        )
+        if "" in args.keep_categories:
+            parser.error("--keep-categories needs one or more nonempty category names.")
     return args
 
 
@@ -768,6 +814,16 @@ def compatible_outputs(job):
     return matches
 
 
+def read_choice(prompt):
+    try:
+        answer = input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        raise ValueError("Selection cancelled.") from None
+    if answer.lower() in {"q", "quit"}:
+        raise ValueError("Selection cancelled.")
+    return answer
+
+
 def choose_option(prompt, choices, explicit_hint):
     if len(choices) == 1:
         return next(iter(choices))
@@ -779,10 +835,7 @@ def choose_option(prompt, choices, explicit_hint):
         detail = f"  {label}" if label else ""
         print(f"  {index}. {key}{detail}", flush=True)
     while True:
-        try:
-            answer = input("Enter a number or ID (Enter to cancel): ").strip()
-        except (EOFError, KeyboardInterrupt):
-            answer = ""
+        answer = read_choice("Enter a number or ID (Enter to cancel): ")
         if not answer:
             raise ValueError("Selection cancelled.")
         if answer in choices:
@@ -848,6 +901,51 @@ def background_label(value):
     if len(background) == 1:
         return background[0], len(names)
     return None
+
+
+def mask_categories(exposures, rows):
+    """List non-background labels in input order, even across different schemas."""
+    import numpy as np
+
+    names = np.asarray(exposures[f"{ANNOTATION}/label_names"])
+    categories = {}
+    for schema in dict.fromkeys(stored_text(names[row]) for row in rows):
+        ids = background_label(schema)
+        if ids is None:
+            continue
+        labels = zip(normalized_label_names(schema), schema.split(","))
+        for index, (key, name) in enumerate(labels):
+            if index != ids[0] and key:
+                categories.setdefault(key, name.strip())
+    return categories
+
+
+def choose_filters(categories):
+    print("Choose mask categories to keep after backfill (q to cancel).", flush=True)
+    numbers = {}
+    for index, (key, name) in enumerate(categories.items(), 1):
+        numbers[str(index)] = key
+        print(f"  {index}. {name}", flush=True)
+    while True:
+        answer = read_choice("Numbers or names, separated by commas [Enter for all]: ")
+        if not answer or answer.lower() == "all":
+            selected = None
+            break
+        selected = frozenset(
+            numbers.get(item.strip(), normalized_label_names(item)[0])
+            for item in answer.split(",")
+        )
+        if selected <= categories.keys():
+            break
+        print("Choose listed categories, for example 1 or 1,2.", flush=True)
+    while True:
+        answer = read_choice("Keep connected regions larger than (Å²) [Enter for any size]: ")
+        if not answer:
+            return selected, None
+        try:
+            return selected, component_area(answer)
+        except argparse.ArgumentTypeError as error:
+            print(error, flush=True)
 
 
 def native_junk_areas(source, exposures):
@@ -941,7 +1039,7 @@ def load_label_grid(project_dir, stored_path, index, expected_shape, num_labels)
 
 
 def resize_proposal(proposal, shape):
-    """Map the proposed detector region to another grid covering the same field of view."""
+    """Map detector pixels to another grid covering the same field of view."""
     import numpy as np
 
     if proposal.shape == shape:
@@ -1000,6 +1098,99 @@ def find_junk_fill(labels, edge, args, match):
     return chosen[0], "filled"
 
 
+def filter_components(labels, background, keep_ids, minimum_area, pixel_size):
+    """Filter same-label, 8-connected regions on the primary annotation grid."""
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    dtype = np.promote_types(labels.dtype, np.min_scalar_type(background))
+    labels = labels.astype(dtype, copy=False)
+    if minimum_area is None:
+        return np.where(np.isin(labels, keep_ids), labels, background), None
+
+    pixel_area = pixel_size * pixel_size
+    if not (pixel_size > 0 and math.isfinite(pixel_area) and pixel_area > 0):
+        raise ValueError("A positive annotation pixel size in Å is required for area filtering.")
+    filtered = np.full_like(labels, background)
+    connectivity = np.ones((3, 3), dtype=bool)
+    remaining = 0
+    for label in keep_ids:
+        mask = labels == label
+        if np.count_nonzero(mask) * pixel_area <= minimum_area:
+            continue
+        components, _ = ndi.label(mask, structure=connectivity)
+        keep = np.bincount(components.ravel()) * pixel_area > minimum_area
+        keep[0] = False
+        remaining += int(np.count_nonzero(keep))
+        filtered[keep[components]] = label
+    return filtered, remaining
+
+
+def repair_filtered_gaps(primary, filtered, background):
+    """Restore mixed-label patches surrounded by a retained mask, in place.
+
+    A gap can open onto one detector edge. Reject the entire gap if it
+    contains any pre-filter background, including enclosed clean ice.
+    """
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    # Four-connected background is the dual of the eight-connected masks.
+    gaps, count = ndi.label(filtered == background)
+    repaired = restored = 0
+    for index, bounds in enumerate(ndi.find_objects(gaps, max_label=count), 1):
+        contacts = sum(
+            (part.start == 0) + (part.stop == size)
+            for part, size in zip(bounds, filtered.shape)
+        )
+        if contacts > 1:
+            continue
+        window = tuple(
+            slice(max(0, part.start - 1), part.stop + 1) for part in bounds
+        )
+        gap = gaps[window] == index
+        if np.any(primary[window][gap] == background):
+            continue
+        border = ndi.binary_dilation(gap) & ~gap
+        surrounding = np.unique(filtered[window][border])
+        if len(surrounding) != 1 or surrounding[0] == background:
+            continue
+        filtered[window][gap] = surrounding[0]
+        repaired += 1
+        restored += int(np.count_nonzero(gap))
+    return repaired, restored
+
+
+def repair_filtered_rim(filtered, background, args):
+    """Retry the convex-side fit on the remaining mask after filtering."""
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    edge = filtered != background
+    match = {}
+    addition, reason = find_carbon_fill(
+        edge,
+        edge_gap_fraction=args.edge_gap_fraction,
+        min_bow_fraction=args.min_bow_fraction,
+        min_rim_percent=args.min_rim_percent,
+        match=match,
+    )
+    if reason != "filled":
+        return 0
+    rim = match["confirmed_region"] & edge
+    labels = np.unique(filtered[rim])
+    if len(labels) != 1:
+        return 0
+    # Extend only the retained component. A disconnected island could evade
+    # the minimum-area filter or belong to a different hole.
+    connected = ndi.binary_propagation(
+        rim, structure=np.ones((3, 3), dtype=bool), mask=rim | addition
+    )
+    addition &= connected
+    filtered[addition] = labels[0]
+    return int(np.count_nonzero(addition))
+
+
 def repair_row(
     project_dir,
     annotation,
@@ -1022,8 +1213,13 @@ def repair_row(
     if not value("is_annotated", True) or not (full_path or small_path):
         return "no_annotation", {}
     names = value("label_names", "")
+    filtering = (
+        args.keep_categories is not None or args.min_component_area_a2 is not None
+    )
     ids = background_label(names)
     if ids is None:
+        if filtering:
+            raise ValueError("Filtering needs an unambiguous background label in annotation metadata.")
         return "no_background_label", {}
     background, num_labels = ids
     declared_count = int(value("num_labels", 0))
@@ -1034,7 +1230,10 @@ def repair_row(
     primary_suffix = "" if full_path else "_small"
     index = int(value("idx", 0))
     shape = tuple(value(f"shape{primary_suffix}", (0, 0)))
-    if junk_areas is not None and full_path and len(shape) == 2 and min(shape) > 0:
+    if (
+        not filtering and junk_areas is not None and full_path
+        and len(shape) == 2 and min(shape) > 0
+    ):
         percent = prefilter_percent(
             junk_areas, row, names, background, num_labels, args.min_rim_percent
         )
@@ -1054,16 +1253,17 @@ def repair_row(
     percent = 100 * (edge_count / labels.size)
     record["junk_percent"] = percent
     record["junk_percent_source"] = "label_grid"
-    if not edge_count:
-        return "no_junk_pixels", {}
-    if percent < args.min_rim_percent:
-        return "below_min_rim_percent", {}
     match = {}
-    proposal, reason = find_junk_fill(labels, edge, args, match)
+    if not edge_count:
+        reason = "no_junk_pixels"
+    elif percent < args.min_rim_percent:
+        reason = "below_min_rim_percent"
+    else:
+        proposal, reason = find_junk_fill(labels, edge, args, match)
     for field in ("rim_pixels", "rim_percent"):
         if field in match:
             record[field] = match[field]
-    if reason != "filled":
+    if reason != "filled" and not filtering:
         return reason, {}
 
     grids = {primary_suffix: labels}
@@ -1075,54 +1275,123 @@ def repair_row(
             tuple(value("shape_small", (0, 0))),
             num_labels,
         )
-    additions = {}
-    for suffix, grid in grids.items():
-        change = resize_proposal(proposal, grid.shape) & (grid == background)
-        additions[suffix] = change
-        count_field = (
-            "pixels_added" if suffix == primary_suffix else "small_pixels_added"
-        )
-        record[count_field] = np.count_nonzero(change)
-    if not (record["pixels_added"] or record["small_pixels_added"]):
-        return "no_background_to_fill", {}
-    if output_dir is None:
-        return "filled", {}
-
     updates = {}
-    involved = set()
-    for grid in grids.values():
-        confirmed = resize_proposal(match["confirmed_region"], grid.shape)
-        involved.update(map(int, np.unique(grid[confirmed])))
-    involved.discard(background)
-    involved = sorted(involved)
-    if not involved:
-        raise ValueError("The matched rim has no usable junk label.")
-    fill_label = involved[0]
+    edited = grids.copy()
     flag_field = f"{JUNK_PARAMS}/label_is_junk"
-    if flag_field in annotation:
-        flags = np.array(annotation[flag_field][row], copy=True)
-        if flags.ndim != 1 or involved[-1] >= len(flags):
-            raise ValueError(
-                "Junk-mask flags do not cover the labels in the matched rim."
+    if reason == "filled":
+        additions = {}
+        for suffix, grid in grids.items():
+            change = resize_proposal(proposal, grid.shape) & (grid == background)
+            additions[suffix] = change
+            count_field = (
+                "pixels_added" if suffix == primary_suffix else "small_pixels_added"
             )
-        fill_label = next((label for label in involved if flags[label]), fill_label)
-        if not np.all(flags[involved]):
-            flags[involved] = 1
-            updates[flag_field] = flags
-    for suffix, grid in grids.items():
-        # Keep wider source types and ensure a sparse grid can hold the target label ID.
-        dtype = np.promote_types(grid.dtype, np.min_scalar_type(fill_label))
-        new_labels = grid.astype(dtype, copy=True)
-        new_labels[additions[suffix]] = fill_label
+            record[count_field] = np.count_nonzero(change)
+        if not (record["pixels_added"] or record["small_pixels_added"]):
+            reason = "no_background_to_fill"
+        elif output_dir is not None or filtering:
+            involved = set()
+            for grid in grids.values():
+                confirmed = resize_proposal(match["confirmed_region"], grid.shape)
+                involved.update(map(int, np.unique(grid[confirmed])))
+            involved.discard(background)
+            if not involved:
+                raise ValueError("The matched rim has no usable junk label.")
+            involved = sorted(involved)
+            fill_label = involved[0]
+            if flag_field in annotation:
+                flags = np.array(annotation[flag_field][row], copy=True)
+                if flags.ndim != 1 or involved[-1] >= len(flags):
+                    raise ValueError(
+                        "Junk-mask flags do not cover the labels in the matched rim."
+                    )
+                fill_label = next((label for label in involved if flags[label]), fill_label)
+                if not np.all(flags[involved]):
+                    flags[involved] = 1
+                    updates[flag_field] = flags
+            for suffix, grid in grids.items():
+                dtype = np.promote_types(grid.dtype, np.min_scalar_type(fill_label))
+                edited[suffix] = grid.astype(dtype, copy=True)
+                edited[suffix][additions[suffix]] = fill_label
+
+    if filtering:
+        keep_ids = tuple(
+            label
+            for label, name in enumerate(normalized_label_names(names))
+            if label != background
+            and (args.keep_categories is None or name in args.keep_categories)
+        )
+        primary = edited[primary_suffix]
+        minimum = args.min_component_area_a2
+        pixel_size = float(value(f"psize_A{primary_suffix}", 0)) if minimum is not None else 0
+        filtered, components = filter_components(
+            primary, background, keep_ids, minimum, pixel_size
+        )
+        remaining = int(np.count_nonzero(filtered != background))
+        removed = int(np.count_nonzero(primary != background)) - remaining
+        repaired = restored = second_fill = 0
+        if removed and remaining:
+            repaired, restored = repair_filtered_gaps(primary, filtered, background)
+            if (
+                removed > restored
+                and 100 * ((remaining + restored) / primary.size) >= args.min_rim_percent
+            ):
+                second_fill = repair_filtered_rim(filtered, background, args)
+        record["filter_removed_pixels"] = removed
+        record["patches_repaired"] = repaired
+        record["patch_pixels_restored"] = restored
+        record["second_rim_pixels_added"] = second_fill
+        record["filter_remaining_pixels"] = remaining + restored + second_fill
+        changed = removed > 0
+        if components is not None:
+            if (restored or second_fill) and components > 1:
+                from scipy import ndimage as ndi
+
+                # A restored patch can reconnect fragments of one category.
+                components = sum(
+                    ndi.label(filtered == label, structure=np.ones((3, 3)))[1]
+                    for label in keep_ids
+                )
+            record["filter_remaining_components"] = components
+        edited[primary_suffix] = filtered
+        if full_path and small_path:
+            small = edited["_small"]
+            if minimum is not None or restored or second_fill:
+                edited["_small"] = resize_proposal(filtered, small.shape)
+            else:
+                edited["_small"], _ = filter_components(small, background, keep_ids, None, 0)
+            changed = changed or not np.array_equal(small, edited["_small"])
+        if args.keep_categories is not None and flag_field in annotation:
+            original = annotation[flag_field][row]
+            flags = np.array(updates.get(flag_field, original), copy=True)
+            if flags.ndim != 1 or len(flags) < num_labels:
+                raise ValueError("Junk-mask flags do not cover the annotation labels.")
+            flags[~np.isin(np.arange(len(flags)), keep_ids)] = 0
+            if not np.array_equal(flags, original):
+                updates[flag_field] = flags
+                changed = True
+            else:
+                updates.pop(flag_field, None)
+        record["filter_changed"] = changed
+
+    if output_dir is None:
+        return reason, {}
+    changed_grids = [
+        suffix for suffix, grid in grids.items()
+        if not np.array_equal(grid, edited[suffix])
+    ]
+    # The two stored grids share one stack index. Reset it only when both point at standalone arrays.
+    to_write = grids if changed_grids and (index or not filtering) else changed_grids
+    for suffix in to_write:
         target = output_dir / f"{record['uid']}_junk{suffix}.npy"
         with target.open("xb") as handle:
-            np.save(handle, new_labels, allow_pickle=False)
+            np.save(handle, edited[suffix], allow_pickle=False)
         updates[f"{ANNOTATION}/path{suffix}"] = target.relative_to(
             project_dir
         ).as_posix()
-    if f"{ANNOTATION}/idx" in annotation:
+    if changed_grids and f"{ANNOTATION}/idx" in annotation:
         updates[f"{ANNOTATION}/idx"] = 0
-    return "filled", updates
+    return reason, updates
 
 
 def inspect_in_order(rows, inspect, workers):
@@ -1215,8 +1484,11 @@ def scan(
 
 
 def write_report(path, reports):
+    fields = REPORT_FIELDS
+    if any("filter_remaining_pixels" in row for row in reports):
+        fields += FILTER_REPORT_FIELDS
     with path.open("x", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, REPORT_FIELDS)
+        writer = csv.DictWriter(handle, fields)
         writer.writeheader()
         writer.writerows(reports)
 
@@ -1234,6 +1506,25 @@ def report_summary(reports):
     prefiltered = sum(row.get("junk_percent_source") == "junk_stats" for row in reports)
     if prefiltered:
         summary += f" Native area statistics avoided {prefiltered:,} mask opens."
+    filtered = [row for row in reports if "filter_remaining_pixels" in row]
+    if filtered:
+        retained = sum(row["filter_remaining_pixels"] > 0 for row in filtered)
+        removed = sum(row["filter_removed_pixels"] for row in filtered)
+        patches = sum(row["patches_repaired"] for row in filtered)
+        restored = sum(row["patch_pixels_restored"] for row in filtered)
+        patched = sum(row["patches_repaired"] > 0 for row in filtered)
+        refilled = sum(row["second_rim_pixels_added"] > 0 for row in filtered)
+        changed = sum(row["filter_changed"] for row in filtered)
+        summary += (
+            f" After backfill, filtering changed {changed:,} of {len(filtered):,} annotations, "
+            f"removing {removed:,} primary-grid pixels. The second pass restored {restored:,} "
+            f"pixels in {patches:,} patches on {patched:,} exposures. "
+            f"Refitting the retained rims filled {refilled:,} exposures. "
+            f"Final masks cover {retained:,} exposures."
+        )
+        if "filter_remaining_components" in filtered[0]:
+            components = sum(row["filter_remaining_components"] for row in filtered)
+            summary += f" Retained {components:,} connected regions on the primary grids."
     return summary
 
 
@@ -1305,12 +1596,41 @@ def run(args):
         args.micrograph,
         args.max_exposures,
     )
+    prompt_filters = (
+        args.source[1] is None
+        and args.keep_categories is None
+        and args.min_component_area_a2 is None
+        and sys.stdin.isatty()
+    )
+    if prompt_filters or args.keep_categories is not None:
+        available = mask_categories(exposures, rows)
+        if prompt_filters and available:
+            args.keep_categories, args.min_component_area_a2 = choose_filters(available)
+    filtering = (
+        args.keep_categories is not None or args.min_component_area_a2 is not None
+    )
+    category_description = "all categories"
+    if args.keep_categories is not None:
+        unknown = args.keep_categories - available.keys()
+        if unknown:
+            raise ValueError(
+                f"Unknown mask categories {', '.join(sorted(unknown))}. "
+                f"Available categories: {', '.join(sorted(available.values())) or 'none'}."
+            )
+        category_description = ", ".join(
+            available[name] for name in sorted(args.keep_categories)
+        )
     junk_areas = native_junk_areas(source, exposures)
     summary = (
         f"Inspecting {len(rows):,} of {len(exposures):,} exposures from {project.uid}/{source.uid}:{name}. "
         f"Minimum matched rim area {args.min_rim_percent:g}%. "
         f"Maximum edge gap {args.edge_gap_fraction:.1%}, minimum bow {args.min_bow_fraction:.1%}."
     )
+    if filtering:
+        summary += f" After backfill, keep {category_description}"
+        if args.min_component_area_a2 is not None:
+            summary += f" in connected regions larger than {args.min_component_area_a2:g} Å²"
+        summary += ". Repair mixed-category gaps after filtering."
     status(summary)
     if args.dry_run:
         _, reports = scan(
@@ -1325,7 +1645,8 @@ def run(args):
         status(report_summary(reports))
         return None
 
-    job = project.create_external_job(args.workspace, title="Backfill junk masks")
+    title = "Backfill and filter junk masks" if filtering else "Backfill junk masks"
+    job = project.create_external_job(args.workspace, title=title)
     status(f"Created External job {project.uid}/{job.uid}.")
     job.add_input(
         type="exposure",
